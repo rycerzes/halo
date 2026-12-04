@@ -6,6 +6,7 @@ weights the grade terms into a reward, computes advantages and takes one forward
 
 import random
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
 import numpy as np
@@ -222,9 +223,20 @@ class InnerRun:
 
 
 def evaluate_sampler(
-    sampler, tokenizer, task: TaskBase, split: str, count: int, seed: int, max_tokens: int, tier: int | None = None
+    sampler,
+    tokenizer,
+    task: TaskBase,
+    split: str,
+    count: int,
+    seed: int,
+    max_tokens: int,
+    tier: int | None = None,
+    record: Callable[[Item, str, Grade], None] | None = None,
 ) -> EvalResult:
-    """Greedy-decode `count` items of `split` (optionally one tier) with `sampler`; aggregate scores only."""
+    """Greedy-decode `count` items of `split` (optionally one tier) with `sampler`; aggregate scores only.
+
+    `record` sees each item, completion and grade; it is for operator diagnostics and never reaches the agent.
+    """
     if split not in ("dev", "hidden", "train"):
         raise ToolError("invalid_argument", f"unknown split {split!r}")
     items = task.items(split, seed=seed, count=count, tier=tier)
@@ -234,10 +246,13 @@ def evaluate_sampler(
     futures = [
         sampler.sample(prompt=chat_prompt(tokenizer, i.prompt), num_samples=1, sampling_params=params) for i in items
     ]
-    grades = [
-        task.grade(item, tokenizer.decode(list(f.result().sequences[0].tokens), skip_special_tokens=True))
-        for item, f in zip(items, futures, strict=True)
-    ]
+    grades = []
+    for item, future in zip(items, futures, strict=True):
+        completion = tokenizer.decode(list(future.result().sequences[0].tokens), skip_special_tokens=True)
+        grade = task.grade(item, completion)
+        grades.append(grade)
+        if record is not None:
+            record(item, completion, grade)
     return EvalResult(
         split=split,
         items=len(items),

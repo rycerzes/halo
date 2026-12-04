@@ -174,3 +174,15 @@ def test_evaluate_returns_aggregates_and_refuses_unknown_split():
     assert (result.items, result.accuracy, result.format_rate) == (10, 1.0, 1.0)
     with pytest.raises(ToolError):
         evaluate_sampler(sampler, _Tokenizer(), task, "test", 10, seed=0, max_tokens=64)
+
+
+def test_evaluate_record_sees_every_item_without_changing_the_aggregate():
+    task = TASKS["string_transform"]
+    sampler = _Sampler(task)
+    sampler.remember(task.items("dev", seed=0, count=5))
+    seen = []
+    result = evaluate_sampler(
+        sampler, _Tokenizer(), task, "dev", 5, 0, 64, record=lambda i, c, g: seen.append(g.correct)
+    )
+    assert seen == [1.0] * 5
+    assert result.accuracy == 1.0

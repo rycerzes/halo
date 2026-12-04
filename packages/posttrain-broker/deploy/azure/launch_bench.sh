@@ -14,6 +14,7 @@ export BENCH_ARGS="$BENCH_ARGS"
 export TRACKIO_BUCKET=${TRACKIO_BUCKET:-rycerzes/posttrain-inner-runs}
 export TRACKIO_PROJECT="$JOB-$(date -u +%Y%m%d-%H%M)"
 export HF_TOKEN=${HF_TOKEN:-}
+export REPLICA_TIMEOUT=${REPLICA_TIMEOUT:-3600}
 here=$(cd "$(dirname "$0")" && pwd)
 pkg_root=$(cd "$here/../.." && pwd)
 
@@ -37,7 +38,7 @@ spec = {
         "workloadProfileName": "gpu-a100",
         "configuration": {
             "triggerType": "Manual",
-            "replicaTimeout": 3600,
+            "replicaTimeout": int(env.get("REPLICA_TIMEOUT", "3600")),
             "replicaRetryLimit": 3,
             "manualTriggerConfig": {"parallelism": 1, "replicaCompletionCount": 1},
             "secrets": [

@@ -1,10 +1,13 @@
 """Measure the inner RL service.
 
-`screen`: base accuracy of every task family and tier. `rl`: step time and learning with N concurrent runs, plus a
-checkpoint round trip. Prints one `BENCH {json}` line per result and logs the same numbers to trackio.
+`screen`: base accuracy of every task family and tier, with a few sample completions. `rl`: step time and learning
+with N concurrent runs, plus a checkpoint round trip. `calibrate`: the calibration gate, several seeds of several
+learning rates per family, scored on the hidden split. Prints one `BENCH {json}` line per result and logs the same
+numbers to trackio.
 """
 
 import argparse
+import itertools
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -25,14 +28,38 @@ def _emit(kind: str, **fields) -> None:
 def _screen(service, args, tracker: Tracker) -> None:
     base = service.create_sampling_client(base_model=args.base_model)
     tokenizer = base.get_tokenizer()
-    run = tracker.run(f"screen-{args.base_model.split('/')[-1]}", "screen", vars(args))
+    run = tracker.run(f"screen-{args.base_model.split('/')[-1]}-{args.max_tokens}tok", "screen", vars(args))
     step = 0
     for task_id in args.tasks:
         task = TASKS[task_id]
         for tier in task.tiers:
+            shown = []
+
+            def record(item, completion, grade, shown=shown, task_id=task_id, tier=tier):
+                if len(shown) < args.samples:
+                    shown.append(1)
+                    _emit(
+                        "sample",
+                        task=task_id,
+                        tier=tier,
+                        answer=item.answer[:120],
+                        completion_tail=completion[-300:],
+                        completion_chars=len(completion),
+                        correct=grade.correct,
+                        format=grade.format,
+                    )
+
             started = time.monotonic()
             result = evaluate_sampler(
-                base, tokenizer, task, "dev", args.eval_items, seed=0, max_tokens=args.max_tokens, tier=tier
+                base,
+                tokenizer,
+                task,
+                "dev",
+                args.eval_items,
+                seed=0,
+                max_tokens=args.max_tokens,
+                tier=tier,
+                record=record,
             )
             seconds = time.monotonic() - started
             _emit("base_eval", model=args.base_model, task=task_id, tier=tier, seconds=seconds, **asdict(result))
@@ -49,41 +76,51 @@ def _screen(service, args, tracker: Tracker) -> None:
             step += 1
 
 
-def _rl_one(service, args, index: int, tracker: Tracker) -> None:
-    config = RunConfig(learning_rate=args.learning_rate, tier=args.tier)
-    run = InnerRun(service, args.base_model, TASKS[args.task], config, seed=index)
-    tracked = tracker.run(f"{args.task}-lr{args.learning_rate:g}-run{index}", args.task, asdict(config))
+def _train_and_score(service, args, task_id: str, tier, learning_rate: float, seed: int, tracker: Tracker) -> None:
+    config = RunConfig(learning_rate=learning_rate, tier=tier, max_tokens=args.max_tokens)
+    run = InnerRun(service, args.base_model, TASKS[task_id], config, seed=seed)
+    name = f"{task_id}-t{tier}-lr{learning_rate:g}-s{seed}"
+    tracked = tracker.run(name, f"{args.mode}-{task_id}", asdict(config))
     for _ in range(args.steps):
         stats = run.train_step()
-        _emit("step", run=index, **asdict(stats))
+        _emit("step", run=name, **asdict(stats))
         if tracked is not None:
             tracked.log({k: v for k, v in asdict(stats).items() if v is not None and k != "step"}, step=stats.step)
-    result = run.evaluate("dev", args.eval_items, seed=0)
-    _emit("eval_after", run=index, **asdict(result))
+    split = "hidden" if args.mode == "calibrate" else "dev"
+    result = run.evaluate(split, args.eval_items, seed=0)
+    _emit("eval_after", run=name, task=task_id, tier=tier, learning_rate=learning_rate, seed=seed, **asdict(result))
     if tracked is not None:
-        tracked.log({"dev/accuracy": result.accuracy, "dev/partial": result.partial}, step=args.steps)
-    if index == 0:
-        started = time.monotonic()
-        path = run.save("bench-final")
-        saved = time.monotonic()
-        run.load(path)
-        _emit("checkpoint", save_s=saved - started, load_s=time.monotonic() - saved, path=path)
+        tracked.log({f"{split}/accuracy": result.accuracy, f"{split}/partial": result.partial}, step=args.steps)
+
+
+def _base_hidden(service, args, task_id: str, tier) -> None:
+    base = service.create_sampling_client(base_model=args.base_model)
+    result = evaluate_sampler(
+        base, base.get_tokenizer(), TASKS[task_id], "hidden", args.eval_items, 0, args.max_tokens, tier=tier
+    )
+    _emit("base_hidden", task=task_id, tier=tier, **asdict(result))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("screen", "rl"))
+    parser.add_argument("mode", choices=("screen", "rl", "calibrate"))
     parser.add_argument("--base-url", default="http://localhost:10610")
     parser.add_argument("--api-key", required=True)
     parser.add_argument("--base-model", default="Qwen/Qwen3-0.6B")
-    parser.add_argument("--tasks", nargs="+", default=sorted(TASKS), help="screen: families to measure")
+    parser.add_argument(
+        "--tasks", nargs="+", default=sorted(TASKS), help="screen/calibrate: families, as id or id:tier"
+    )
     parser.add_argument("--task", default="rg_strings", choices=sorted(TASKS), help="rl: family to train")
     parser.add_argument("--tier", type=int, default=None)
     parser.add_argument("--runs", type=int, default=1, help="rl: concurrent inner runs on the same server")
+    parser.add_argument("--learning-rates", type=float, nargs="+", default=[1e-6, 5e-5, 1e-3], help="calibrate")
+    parser.add_argument("--seeds", type=int, default=3, help="calibrate: seeds per learning rate")
+    parser.add_argument("--concurrency", type=int, default=6, help="calibrate: runs at once on the server")
     parser.add_argument("--steps", type=int, default=5)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--eval-items", type=int, default=100)
     parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--samples", type=int, default=0, help="screen: completions shown per family and tier")
     parser.add_argument("--trackio-project", default=None)
     parser.add_argument("--trackio-bucket", default=None)
     args = parser.parse_args()
@@ -94,9 +131,25 @@ def main() -> None:
     try:
         if args.mode == "screen":
             _screen(service, args, tracker)
-        else:
+        elif args.mode == "rl":
             with ThreadPoolExecutor(max_workers=args.runs) as pool:
-                for future in [pool.submit(_rl_one, service, args, i, tracker) for i in range(args.runs)]:
+                futures = [
+                    pool.submit(_train_and_score, service, args, args.task, args.tier, args.learning_rate, i, tracker)
+                    for i in range(args.runs)
+                ]
+                for future in futures:
+                    future.result()
+        else:
+            families = [(t.split(":")[0], int(t.split(":")[1]) if ":" in t else None) for t in args.tasks]
+            for task_id, tier in families:
+                _base_hidden(service, args, task_id, tier)
+            jobs = itertools.product(families, args.learning_rates, range(args.seeds))
+            with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+                futures = [
+                    pool.submit(_train_and_score, service, args, task_id, tier, lr, seed, tracker)
+                    for (task_id, tier), lr, seed in jobs
+                ]
+                for future in futures:
                     future.result()
     finally:
         tracker.upload()
