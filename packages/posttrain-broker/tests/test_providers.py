@@ -6,6 +6,7 @@ def test_account_env_maps_one_person_and_splits_modal():
     environ = {
         "TOKEN_MODAL_ALICE": '"ak-1:as-2"',
         "TOKEN_HUGGINGFACE_ALICE": "'hf_x'",
+        "TOKEN_BREV_ALICE": "brev_k",
         "TOKEN_OPENROUTER_ALICE": " ",
         "TOKEN_NEBIUS_BOB": "nb",
         "WHITECIRCLE_ENVIRONMENT_ID_ALICE": "env-1",
@@ -14,6 +15,7 @@ def test_account_env_maps_one_person_and_splits_modal():
         "MODAL_TOKEN_ID": "ak-1",
         "MODAL_TOKEN_SECRET": "as-2",
         "HF_TOKEN": "hf_x",
+        "BREV_API_KEY": "brev_k",
         "WHITECIRCLE_ENVIRONMENT_ID": "env-1",
     }
 
