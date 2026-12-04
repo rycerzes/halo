@@ -39,7 +39,7 @@ spec = {
         "configuration": {
             "triggerType": "Manual",
             "replicaTimeout": int(env.get("REPLICA_TIMEOUT", "3600")),
-            "replicaRetryLimit": 3,
+            "replicaRetryLimit": 5,  # serverless GPU cold starts fail the first attempts
             "manualTriggerConfig": {"parallelism": 1, "replicaCompletionCount": 1},
             "secrets": [
                 {"name": "tuftcfg", "value": env["CONFIG_B64"]},
