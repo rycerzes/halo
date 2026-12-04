@@ -1,0 +1,70 @@
+# mini-swe-agent settings for an episode, text mode (bash blocks parsed from the reply). The system template and
+# the action format are mini-swe-agent v2.4.6's `mini_textbased.yaml`; the instance template carries our TASK.md.
+agent:
+  system_template: |
+    You are a helpful assistant that can interact with a computer.
+
+    Your response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).
+    Include a THOUGHT section before your command where you explain your reasoning process.
+    Format your response as shown in <format_example>.
+
+    <format_example>
+    Your reasoning and analysis here. Explain why you want to perform the action.
+
+    ```mswea_bash_command
+    your_command_here
+    ```
+    </format_example>
+
+    Failure to follow these rules will cause your response to be rejected.
+  instance_template: |
+    {{task}}
+
+    ## How you work here
+
+    1. Every response must contain exactly one action, in triple backticks as shown above.
+    2. Directory and environment changes do not persist: every action runs in a new shell in the workspace.
+    3. Create files with heredocs (`cat <<'EOF' > file.py`), edit them with `sed -i`, read them with `sed -n`.
+    4. When you are done, run `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` on its own. You cannot continue after
+       that.
+  max_consecutive_format_errors: 3
+  cost_limit: 0
+model:
+  model_class: litellm_textbased
+  model_kwargs:
+    drop_params: true
+  observation_template: |
+    {% if output.exception_info -%}
+    <exception>{{output.exception_info}}</exception>
+    {% endif -%}
+    <returncode>{{output.returncode}}</returncode>
+    {% if output.output | length < 10000 -%}
+    <output>
+    {{ output.output -}}
+    </output>
+    {%- else -%}
+    <warning>The output was too long; showing the start and the end. Redirect long output to a file.</warning>
+    <output_head>
+    {{ output.output[:5000] }}
+    </output_head>
+    <output_tail>
+    {{ output.output[-5000:] }}
+    </output_tail>
+    {%- endif -%}
+  format_error_template: |
+    {% if finish_reason is defined and finish_reason in ["length", "tool_calls"] -%}
+    Your previous response reached the output token limit before you produced a complete action. Respond more
+    concisely and provide exactly one action in the required format.
+    {%- else -%}
+    Format error:
+
+    <error>
+    {{error}}
+    </error>
+
+    Provide EXACTLY ONE action in triple backticks, found {{actions|length}} actions:
+
+    ```mswea_bash_command
+    <action>
+    ```
+    {%- endif %}

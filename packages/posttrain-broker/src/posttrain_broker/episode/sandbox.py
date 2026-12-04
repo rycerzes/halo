@@ -1,0 +1,171 @@
+"""Where the agent's commands run: mini-swe-agent's bubblewrap environment with the network and PIDs unshared.
+
+Each command gets a fresh sandbox with no network, a read-only system, the workspace mounted read-write, the
+sandbox Python read-only, and the episode's sockets. A bridge started before each command makes TuFT and the
+broker reachable on 127.0.0.1, and every process ends with the command. `LocalBridgeEnvironment` runs commands
+unsandboxed with a host-side bridge, for development on machines without bwrap (macOS); it isolates nothing.
+"""
+
+import asyncio
+import os
+import shlex
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any
+
+from minisweagent.environments.extra.bubblewrap import BubblewrapEnvironment, BubblewrapEnvironmentConfig
+from minisweagent.environments.local import LocalEnvironment, LocalEnvironmentConfig
+
+from posttrain_broker.episode import bridge
+from posttrain_broker.episode.workspace import BROKER_PORT, SANDBOX_API_KEY, TUFT_PORT
+
+SOCKETS_IN_SANDBOX = "/run/pb"
+BRIDGE_IN_SANDBOX = "/opt/pb/bridge.py"
+_SYSTEM_DIRS = ("/usr", "/bin", "/lib", "/lib64", "/sbin", "/etc")
+
+
+def sandbox_env(base_model: str, workspace: Path, python_bin: Path, hf_home: Path | None) -> dict[str, str]:
+    env = {
+        "PATH": f"{workspace}/bin:{python_bin}:/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(workspace),
+        "TINKER_BASE_URL": f"http://127.0.0.1:{TUFT_PORT}",
+        "TINKER_API_KEY": SANDBOX_API_KEY,
+        "PB_BASE_MODEL": base_model,
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "PAGER": "cat",
+        "MANPAGER": "cat",
+        "PIP_PROGRESS_BAR": "off",
+        "TQDM_DISABLE": "1",
+    }
+    if hf_home is not None:
+        env["HF_HOME"] = str(hf_home)
+    return env
+
+
+def python_prefixes(python: Path) -> list[str]:
+    """Directories the sandbox must see for `python` to run: its venv and the interpreter it was made from."""
+    out = subprocess.run(
+        [str(python), "-I", "-c", "import sys; print(sys.prefix); print(sys.base_prefix)"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    return sorted({str(Path(p).resolve()) for p in out} | {str(python.parent.parent)})
+
+
+def bwrap_args(workspace: Path, socket_dir: Path, python: Path, hf_home: Path | None) -> list[str]:
+    # bwrap applies mounts in order: the fresh /tmp, /proc and /dev go first so that binds under them (a venv or
+    # a workspace in /tmp) stay visible.
+    args = [
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--tmpfs",
+        "/tmp",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+    ]
+    for directory in _SYSTEM_DIRS:
+        args += ["--ro-bind-try", directory, directory]
+    for prefix in python_prefixes(python):
+        args += ["--ro-bind", prefix, prefix]
+    if hf_home is not None:
+        args += ["--ro-bind", str(hf_home), str(hf_home)]
+    args += [
+        "--bind",
+        str(socket_dir),
+        SOCKETS_IN_SANDBOX,
+        "--ro-bind",
+        bridge.__file__,
+        BRIDGE_IN_SANDBOX,
+    ]
+    return args
+
+
+def bridge_prelude(python: str = "python3") -> str:
+    """Shell that starts the bridge and waits until the broker port answers, printing nothing."""
+    routes = f"{TUFT_PORT}={SOCKETS_IN_SANDBOX}/tuft.sock {BROKER_PORT}={SOCKETS_IN_SANDBOX}/broker.sock"
+    return (
+        f"{python} -I {BRIDGE_IN_SANDBOX} {routes} >/dev/null 2>&1 &\n"
+        f"for _ in $(seq 200); do (exec 3<>/dev/tcp/127.0.0.1/{BROKER_PORT}) 2>/dev/null && break; sleep 0.02; done\n"
+    )
+
+
+class SandboxEnvironmentConfig(BubblewrapEnvironmentConfig):
+    python: str = ""
+    """The sandbox's Python (a venv with tinker, numpy and transformers)."""
+
+
+class SandboxEnvironment(BubblewrapEnvironment):
+    """bwrap sandbox for one episode; see the module docstring."""
+
+    def __init__(
+        self,
+        *,
+        workspace: Path,
+        socket_dir: Path,
+        python: Path,
+        base_model: str,
+        hf_home: Path | None = None,
+        timeout: int = 600,
+        **kwargs: Any,
+    ):
+        super().__init__(
+            config_class=SandboxEnvironmentConfig,
+            cwd=str(workspace),
+            env=sandbox_env(base_model, workspace, python.parent, hf_home),
+            timeout=timeout,
+            wrapper_args=bwrap_args(workspace, socket_dir, python, hf_home),
+            python=str(python),
+            **kwargs,
+        )
+
+    def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
+        command = bridge_prelude(shlex.quote(self.config.python)) + action.get("command", "")
+        return super().execute({**action, "command": command}, cwd, timeout=timeout)
+
+    def cleanup(self) -> None:
+        """The workspace belongs to the episode, not to the environment: keep it."""
+        if self.working_dir.exists() and not any(self.working_dir.iterdir()):
+            self.working_dir.rmdir()
+
+
+class HostBridge:
+    """The bridge, run on the host in a thread (local development only)."""
+
+    def __init__(self, socket_dir: Path):
+        self.loop = asyncio.new_event_loop()
+        routes = {TUFT_PORT: str(socket_dir / "tuft.sock"), BROKER_PORT: str(socket_dir / "broker.sock")}
+        self.servers = self.loop.run_until_complete(bridge.serve(routes))
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        async def shutdown() -> None:
+            for server in self.servers:
+                server.close()
+            tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        asyncio.run_coroutine_threadsafe(shutdown(), self.loop).result(timeout=10)
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(timeout=5)
+        self.loop.close()
+
+
+class LocalBridgeEnvironment(LocalEnvironment):
+    """Unsandboxed commands in the workspace with the same environment variables (development only)."""
+
+    def __init__(
+        self, *, workspace: Path, python: Path, base_model: str, hf_home: Path | None = None, timeout: int = 600
+    ):
+        env = sandbox_env(base_model, workspace, python.parent, hf_home)
+        env.pop("HOME")
+        env["PATH"] = env["PATH"] + ":" + os.environ.get("PATH", "")
+        super().__init__(config_class=LocalEnvironmentConfig, cwd=str(workspace), env=env, timeout=timeout)

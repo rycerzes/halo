@@ -1,0 +1,164 @@
+import asyncio
+import json
+import py_compile
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import httpx
+import pytest
+from posttrain_broker.episode import bridge as bridge_module
+from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
+from posttrain_broker.episode.sandbox import HostBridge, bridge_prelude, bwrap_args
+from posttrain_broker.episode.workspace import BROKER_PORT, TUFT_PORT, EpisodeSpec, build, task_text
+from posttrain_broker.tasks import TASKS
+
+
+@pytest.fixture
+def short_dir():
+    """Unix socket paths are limited to ~100 bytes, so keep them out of pytest's long tmp paths."""
+    with tempfile.TemporaryDirectory(dir="/tmp") as path:
+        yield Path(path)
+
+
+def _uds_client(path: Path) -> httpx.Client:
+    return httpx.Client(transport=httpx.HTTPTransport(uds=str(path)), base_url="http://sandbox")
+
+
+@pytest.fixture
+def episode(short_dir):
+    seen = []
+
+    def fake_tuft(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"path": request.url.path})
+
+    evaluated = []
+
+    def dev_eval(path: str) -> dict:
+        evaluated.append(path)
+        return {"split": "dev", "items": 10, "accuracy": 0.5, "partial": 0.6, "format_rate": 1.0}
+
+    state = BrokerState(meter=Meter(Budget(optim_steps=2, sampled_sequences=10, dev_evals=1)), dev_eval=dev_eval)
+    client = httpx.Client(transport=httpx.MockTransport(fake_tuft), base_url="http://tuft")
+    servers = Servers(short_dir / "s", "http://tuft", "tml-real", state, client=client)
+    yield servers, state, seen, evaluated
+    servers.close()
+
+
+def test_proxy_swaps_the_key_and_forwards_allowed_paths(episode):
+    servers, _, seen, _ = episode
+    with _uds_client(servers.tuft_socket) as client:
+        response = client.post("/api/v1/forward_backward", json={"x": 1}, headers={"X-API-Key": "tml-sandbox"})
+    assert response.json() == {"path": "/api/v1/forward_backward"}
+    assert seen[0].headers["X-API-Key"] == "tml-real"
+    assert json.loads(seen[0].content) == {"x": 1}
+
+
+def test_proxy_refuses_other_paths(episode):
+    servers, _, seen, _ = episode
+    with _uds_client(servers.tuft_socket) as client:
+        response = client.get("/api/v1/training_runs")
+    assert response.status_code == 403
+    assert seen == []
+
+
+def test_proxy_charges_steps_and_samples_against_the_budget(episode):
+    servers, state, _, _ = episode
+    with _uds_client(servers.tuft_socket) as client:
+        codes = [client.post("/api/v1/optim_step", json={}).status_code for _ in range(3)]
+        sample_codes = [client.post("/api/v1/asample", json={"num_samples": 6}).status_code for _ in range(2)]
+        refused = client.post("/api/v1/optim_step", json={})
+    assert codes == [200, 200, 429]
+    assert sample_codes == [200, 429]
+    assert refused.headers["x-should-retry"] == "false"
+    assert state.meter.usage.optim_steps == 2
+    assert state.meter.usage.sampled_sequences == 6
+
+
+def test_broker_dev_eval_is_quota_limited_and_submit_keeps_the_last(episode):
+    servers, state, _, evaluated = episode
+    with _uds_client(servers.broker_socket) as client:
+        bad = client.post("/dev_eval", json={"sampler_path": "/etc/passwd"})
+        first = client.post("/dev_eval", json={"sampler_path": "tinker://run/sampler/1"})
+        second = client.post("/dev_eval", json={"sampler_path": "tinker://run/sampler/1"})
+        client.post("/submit", json={"sampler_path": "tinker://run/sampler/1", "report": "r1"})
+        client.post("/submit", json={"sampler_path": "tinker://run/sampler/2", "report": "r2"})
+        status = client.get("/status").json()
+    assert bad.status_code == 400
+    assert first.json()["accuracy"] == 0.5
+    assert first.json()["remaining"]["dev_evals"] == 0
+    assert second.status_code == 429
+    assert evaluated == ["tinker://run/sampler/1"]
+    assert [s.sampler_path for s in state.submissions][-1] == "tinker://run/sampler/2"
+    assert status["used"]["dev_evals"] == 1
+
+
+def test_host_bridge_reaches_the_broker_over_tcp(episode):
+    servers, _, _, _ = episode
+    bridge = HostBridge(servers.broker_socket.parent)
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{BROKER_PORT}") as client:
+            assert "remaining" in client.get("/status").json()
+        with httpx.Client(base_url=f"http://127.0.0.1:{TUFT_PORT}") as client:
+            assert client.get("/api/v1/healthz").json() == {"path": "/api/v1/healthz"}
+    finally:
+        bridge.close()
+
+
+def test_bridge_closes_the_client_when_the_socket_is_missing(short_dir):
+
+    async def check() -> bytes:
+        servers = await bridge_module.serve({0: str(short_dir / "missing.sock")})
+        port = servers[0].sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        data = await reader.read()
+        writer.close()
+        for server in servers:
+            server.close()
+        return data
+
+    assert asyncio.run(check()) == b""
+
+
+def test_workspace_has_only_training_items_and_working_scripts(tmp_path):
+    spec = EpisodeSpec(task_id="string_transform", base_model="Qwen/Qwen3-0.6B", tier=1, samples=12)
+    budget = Budget(optim_steps=30, dev_evals=5, wall_seconds=1200)
+    root = build(tmp_path / "ws", spec, TASKS["string_transform"], budget)
+    rows = [json.loads(line) for line in (root / "samples.jsonl").read_text().splitlines()]
+    assert len(rows) == 12
+    task = TASKS["string_transform"]
+    keys = {i.prompt for i in task.items("train", seed=0, count=12, tier=1)}
+    assert {r["prompt"] for r in rows} == keys
+    hidden = {i.prompt for i in task.items("hidden", seed=0, count=200, tier=1)}
+    assert not keys & hidden
+    text = (root / "TASK.md").read_text()
+    assert "Optimizer steps 30" in text and "5 calls in total" in text and "20 minutes" in text
+    for name in ("dev_eval", "submit", "budget"):
+        path = root / "bin" / name
+        assert path.stat().st_mode & 0o111
+        py_compile.compile(str(path), doraise=True)
+    for name in ("tuft.py", "starter_rl.py"):
+        py_compile.compile(str(root / name), doraise=True)
+
+
+def test_task_text_names_the_family_and_warns_about_the_hidden_test():
+    spec = EpisodeSpec(task_id="rg_countdown", base_model="m", tier=1)
+    text = task_text(spec, Budget())
+    assert "Countdown" in text and "may differ" in text
+
+
+def test_bwrap_args_unshare_everything_and_bind_the_sockets(tmp_path):
+    args = bwrap_args(tmp_path / "ws", tmp_path / "s", Path(sys.executable), None)
+    assert args[:3] == ["--unshare-all", "--die-with-parent", "--new-session"]
+    assert "--share-net" not in args
+    joined = " ".join(args)
+    assert f"--bind {tmp_path / 's'} /run/pb" in joined
+    assert "/opt/pb/bridge.py" in joined
+
+
+def test_bridge_prelude_is_silent_when_nothing_listens():
+    prelude = bridge_prelude("true").replace("seq 200", "seq 2")
+    out = subprocess.run(["bash", "-c", prelude + "echo done"], capture_output=True, text=True, timeout=30)
+    assert out.stdout == "done\n"
