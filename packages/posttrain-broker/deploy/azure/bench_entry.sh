@@ -3,6 +3,7 @@
 #   TUFT_CONFIG_B64  base64 TuFT config      TUFT_API_KEY  key listed in its authorized_users
 #   PKG_B64          base64 tar.gz of packages/posttrain-broker
 #   BENCH_ARGS       arguments for the benchmark runs, ';'-separated (one run per entry)
+#   TRACKIO_PROJECT, TRACKIO_BUCKET, HF_TOKEN   where the runs are logged (optional)
 set -euo pipefail
 TUFT_VERSION=${TUFT_VERSION:-0.2.2}
 VENV=/tmp/tuft-venv
@@ -27,11 +28,14 @@ until curl -sf http://127.0.0.1:10610/api/v1/healthz > /dev/null; do
 done
 echo "BENCH {\"kind\": \"server_ready\", \"seconds\": $(( $(date +%s) - started ))}"
 echo "$PKG_B64" | base64 -d | tar -xz -C /tmp/pkg
-# --no-deps: tinker and numpy stay at the versions TuFT pins.
-"$UV" pip install --quiet --python "$PY" --no-deps /tmp/pkg
+# Keep TuFT's own pins while adding the task libraries and trackio.
+"$UV" pip freeze --python "$PY" | grep -E '^(torch|vllm|transformers|tinker|numpy|huggingface-hub)==' > /tmp/pins.txt
+"$UV" pip install --quiet --python "$PY" -c /tmp/pins.txt "/tmp/pkg[inner]"
+track=()
+if [[ -n "${TRACKIO_PROJECT:-}" ]]; then track=(--trackio-project "$TRACKIO_PROJECT" --trackio-bucket "$TRACKIO_BUCKET"); fi
 IFS=';' read -ra runs <<< "$BENCH_ARGS"
 for args in "${runs[@]}"; do
   # shellcheck disable=SC2086
-  $PY -m posttrain_broker.bench --api-key "$TUFT_API_KEY" $args || { tail -n 80 /tmp/tuft.log; exit 1; }
+  $PY -m posttrain_broker.bench $args --api-key "$TUFT_API_KEY" "${track[@]}" || { tail -n 80 /tmp/tuft.log; exit 1; }
 done
 echo "BENCH {\"kind\": \"done\", \"seconds\": $(( $(date +%s) - started ))}"

@@ -222,12 +222,12 @@ class InnerRun:
 
 
 def evaluate_sampler(
-    sampler, tokenizer, task: TaskBase, split: str, count: int, seed: int, max_tokens: int
+    sampler, tokenizer, task: TaskBase, split: str, count: int, seed: int, max_tokens: int, tier: int | None = None
 ) -> EvalResult:
-    """Greedy-decode `count` items of `split` with `sampler`; aggregate scores only."""
+    """Greedy-decode `count` items of `split` (optionally one tier) with `sampler`; aggregate scores only."""
     if split not in ("dev", "hidden", "train"):
         raise ToolError("invalid_argument", f"unknown split {split!r}")
-    items = task.items(split, seed=seed, count=count)
+    items = task.items(split, seed=seed, count=count, tier=tier)
     params = types.SamplingParams(
         max_tokens=max_tokens, temperature=0.0, stop=[tokenizer.eos_token] if tokenizer.eos_token else None
     )
