@@ -46,7 +46,7 @@ for args in "${runs[@]}"; do
     # shellcheck disable=SC2086
     MSWEA_SILENT_STARTUP=1 $PY -m posttrain_broker.episode.run ${args#episode} --local --out "$out" \
       --base-model "$BASE_MODEL" --tuft-url http://127.0.0.1:10610 --sandbox-python "$PY" \
-      || { tail -n 80 /tmp/tuft.log; exit 1; }
+      || { echo "EPISODE_FAILED"; tail -n 40 /tmp/tuft.log; continue; }
     $PY -c "import json,sys; [print('TRAJ', json.dumps({'role': m['role'], 'content': str(m.get('content'))[-600:]})) for m in json.load(open(sys.argv[1]))['messages'][2:]]" "$out/trajectory.json"
     continue
   fi

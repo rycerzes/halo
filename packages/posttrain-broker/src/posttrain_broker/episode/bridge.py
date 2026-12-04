@@ -1,4 +1,4 @@
-"""Forward TCP ports on 127.0.0.1 to Unix sockets: `python3 bridge.py 10610=/run/pb/tuft.sock ...`.
+"""Forward TCP ports on 127.0.0.1 to Unix sockets: `python3 bridge.py 18610=/run/pb/tuft.sock ...`.
 
 The sandbox has no network of its own (bwrap --unshare-net), so the agent's clients reach TuFT and the broker
 through sockets bound into it; this process makes them reachable at the URLs the clients expect. Standard library

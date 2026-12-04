@@ -24,7 +24,7 @@ from minisweagent.models.test_models import DeterministicModel, make_output
 
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
 from posttrain_broker.episode.sandbox import HostBridge, LocalBridgeEnvironment, SandboxEnvironment
-from posttrain_broker.episode.workspace import EpisodeSpec, build
+from posttrain_broker.episode.workspace import TUFT_PORT, EpisodeSpec, build
 from posttrain_broker.inner_run import EvalResult, evaluate_sampler
 from posttrain_broker.tasks import SCREENABLE, TaskBase
 
@@ -96,7 +96,7 @@ SMOKE_COMMANDS = (
     "budget",
     "python3 starter_rl.py --steps 3 --prompts-per-step 4 2>&1 | tee run.log | tail -5",
     "dev_eval $(grep -o 'sampler=tinker://[^ ]*' run.log | cut -d= -f2-)",
-    "python3 -c \"import urllib.request as u; u.urlopen('http://127.0.0.1:10610/api/v1/training_runs')\" 2>&1 | tail -1",
+    f"python3 -c \"import urllib.request as u; u.urlopen('http://127.0.0.1:{TUFT_PORT}/api/v1/training_runs')\" 2>&1 | tail -1",
     "submit $(grep -o 'sampler=tinker://[^ ]*' run.log | cut -d= -f2-)",
     "budget",
     "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT",

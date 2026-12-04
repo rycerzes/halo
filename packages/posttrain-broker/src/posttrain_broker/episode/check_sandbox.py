@@ -19,7 +19,7 @@ from minisweagent.exceptions import Submitted
 
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
 from posttrain_broker.episode.sandbox import SandboxEnvironment
-from posttrain_broker.episode.workspace import EpisodeSpec, build
+from posttrain_broker.episode.workspace import TUFT_PORT, EpisodeSpec, build
 from posttrain_broker.tasks import TASKS
 
 
@@ -37,7 +37,7 @@ def _checks(env: SandboxEnvironment, workspace: Path) -> list[tuple[str, bool, s
         )
     )
     out = run(
-        "python3 -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:10610/api/v1/healthz').read())\""
+        f"python3 -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:{TUFT_PORT}/api/v1/healthz').read())\""
     )
     results.append(("TuFT proxy reachable through the bridge", "healthz" in out["output"], out["output"][:200]))
     out = run("python3 -c \"import socket; socket.create_connection(('1.1.1.1', 53), timeout=3)\"")

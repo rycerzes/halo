@@ -13,8 +13,10 @@ from pathlib import Path
 from posttrain_broker.episode.broker import Budget
 from posttrain_broker.tasks import TaskBase
 
-TUFT_PORT = 10610
-BROKER_PORT = 10611
+# Ports the agent's clients use inside the sandbox; off TuFT's own 10610 so the unsandboxed --local mode, whose
+# bridge listens on the host next to TuFT, doesn't collide with it.
+TUFT_PORT = 18610
+BROKER_PORT = 18611
 SANDBOX_API_KEY = "tml-sandbox"  # placeholder; the proxy swaps in the real key
 
 FAMILY_TEXT = {
