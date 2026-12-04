@@ -119,3 +119,36 @@ EXECUTION_TRACING = ReasoningCoreTask(
     "rc_execution",
     ("controlled_code_execution", "finite_automaton_execution", "systems_trace", "string_transduction"),
 )
+
+# Held-out candidates, screened for base accuracy before one is chosen. Not in the training registry.
+# Near: reasoning-gym generators of a different skill from the training families. Far: Reasoning Core tasks.
+# Excluded after a local check: reasoning-gym propositional_logic (its reference answer scores 0) and Reasoning Core
+# table_qa (about 37 s to draw one item).
+HELDOUT_CANDIDATES: tuple[TaskBase, ...] = (
+    *(
+        ReasoningGymTask(f"ho_{name}", (GymSource(name),))
+        for name in (
+            "family_relationships",
+            "calendar_arithmetic",
+            "time_intervals",
+            "base_conversion",
+            "syllogism",
+            "shortest_path",
+            "caesar_cipher",
+            "gsm_symbolic",
+            "course_schedule",
+            "bitwise_arithmetic",
+        )
+    ),
+    *(
+        ReasoningCoreTask(f"ho_rc_{name}", (name,))
+        for name in (
+            "set_expression",
+            "graph_successors",
+            "arithmetics",
+            "equation_system",
+            "sequential_induction",
+            "regex_following",
+        )
+    ),
+)

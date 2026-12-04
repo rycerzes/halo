@@ -5,6 +5,7 @@ from posttrain_broker.tasks.library import (
     ARITHMETIC_CONTROL,
     COUNTDOWN,
     EXECUTION_TRACING,
+    HELDOUT_CANDIDATES,
     KNIGHTS_KNAVES,
     STRINGS,
 )
@@ -24,4 +25,7 @@ TASKS: dict[str, TaskBase] = {
     )
 }
 
-__all__ = ["TASKS", "Grade", "Item", "Split", "TaskBase", "split_of"]
+# Screening only: `TASKS` plus the held-out candidates.
+SCREENABLE: dict[str, TaskBase] = {**TASKS, **{task.task_id: task for task in HELDOUT_CANDIDATES}}
+
+__all__ = ["SCREENABLE", "TASKS", "Grade", "Item", "Split", "TaskBase", "split_of"]
