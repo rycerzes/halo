@@ -5,6 +5,7 @@ The split is decided by the tool schema, so dev and hidden items use schemas the
 
 import json
 import random
+import re
 
 from posttrain_broker.tasks.contract import Grade, Item, TaskBase, find_answer
 
@@ -94,6 +95,7 @@ WORDS = (
     "atlas",
 )
 PARAMS_PER_TIER = {1: (1, 2), 2: (3, 3), 3: (4, 5)}
+_FENCED = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 _PROMPT = (
     "You can call this tool:\n{schema}\n\nRequest: {request}\n\n"
@@ -117,6 +119,18 @@ def _phrase(name: str, value: object) -> str:
     if isinstance(value, bool):
         return f"{name.replace('_', ' ')} {'on' if value else 'off'}"
     return f"{name.replace('_', ' ')} {value}"
+
+
+def _find_call(completion: str) -> tuple[str | None, bool]:
+    """Return the tool-call text and whether it was inside answer tags; else the last fenced or bare JSON object."""
+    tagged = find_answer(completion)
+    if tagged is not None:
+        return tagged, True
+    fenced = _FENCED.findall(completion)
+    if fenced:
+        return fenced[-1], False
+    start, end = completion.find("{"), completion.rfind("}")
+    return (completion[start : end + 1], False) if 0 <= start < end else (None, False)
 
 
 def _same(expected: object, given: object) -> bool:
@@ -162,17 +176,19 @@ class ToolCallJsonTask(TaskBase):
         )
 
     def grade(self, item: Item, completion: str) -> Grade:
-        text = find_answer(completion)
+        """Correctness reads the call wherever it is; `format` is 1 only for a call inside answer tags."""
+        text, tagged = _find_call(completion)
         try:
             call = json.loads(text) if text is not None else None
         except json.JSONDecodeError:
             call = None
         if not isinstance(call, dict) or not isinstance(call.get("arguments"), dict):
             return Grade(correct=0.0, format=0.0, partial=0.0, length_chars=len(completion))
+        format_ = float(tagged)
         expected = json.loads(item.answer)
         if call.get("name") != expected["name"]:
-            return Grade(correct=0.0, format=1.0, partial=0.0, length_chars=len(completion))
+            return Grade(correct=0.0, format=format_, partial=0.0, length_chars=len(completion))
         want, got = expected["arguments"], call["arguments"]
         matched = sum(name in got and _same(value, got[name]) for name, value in want.items())
         partial = matched / max(len(want), len(got))
-        return Grade(correct=float(partial == 1.0), format=1.0, partial=partial, length_chars=len(completion))
+        return Grade(correct=float(partial == 1.0), format=format_, partial=partial, length_chars=len(completion))

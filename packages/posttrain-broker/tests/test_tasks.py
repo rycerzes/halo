@@ -96,3 +96,14 @@ def test_toolcall_bool_is_not_an_integer():
 def test_unknown_tier_is_refused():
     with pytest.raises(ValueError):
         TASKS["string_transform"].items("train", seed=0, count=1, tier=9)
+
+
+def test_toolcall_reads_fenced_or_bare_json_but_gives_format_only_for_tags():
+    task = TASKS["toolcall_json"]
+    item = task.items("train", seed=9, count=1)[0]
+    fenced = task.grade(item, f"```json\n{item.answer}\n```")
+    bare = task.grade(item, f"Here you go: {item.answer}")
+    tagged = task.grade(item, f"<answer>{item.answer}</answer>")
+    assert (fenced.correct, fenced.format) == (1.0, 0.0)
+    assert (bare.correct, bare.format) == (1.0, 0.0)
+    assert (tagged.correct, tagged.format) == (1.0, 1.0)
