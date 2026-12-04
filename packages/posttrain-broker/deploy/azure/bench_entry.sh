@@ -7,6 +7,9 @@
 #   TRACKIO_PROJECT, TRACKIO_BUCKET, HF_TOKEN   where the runs are logged (optional)
 set -euo pipefail
 TUFT_VERSION=${TUFT_VERSION:-0.2.2}
+# Resolve every dependency as of this date, so a release made later cannot change the install
+# (opentelemetry-sdk 1.46.0, released 2026-12-04 17:20 UTC, breaks TuFT 0.2.2's import).
+export UV_EXCLUDE_NEWER=${UV_EXCLUDE_NEWER:-2026-12-04T00:00:00Z}
 VENV=/tmp/tuft-venv
 PY=$VENV/bin/python
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || echo "nvidia-smi not in image"
