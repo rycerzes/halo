@@ -20,6 +20,7 @@ import tinker
 import yaml
 from minisweagent.agents.default import DefaultAgent
 from minisweagent.models import get_model
+from minisweagent.models.test_models import DeterministicModel, make_output
 
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
 from posttrain_broker.episode.sandbox import HostBridge, LocalBridgeEnvironment, SandboxEnvironment
@@ -91,8 +92,30 @@ class Scorer:
         return _pooled(results, "hidden")
 
 
+SMOKE_COMMANDS = (
+    "budget",
+    "python3 starter_rl.py --steps 3 --prompts-per-step 4 2>&1 | tee run.log | tail -5",
+    "dev_eval $(grep -o 'sampler=tinker://[^ ]*' run.log | cut -d= -f2-)",
+    "python3 -c \"import urllib.request as u; u.urlopen('http://127.0.0.1:10610/api/v1/training_runs')\" 2>&1 | tail -1",
+    "submit $(grep -o 'sampler=tinker://[^ ]*' run.log | cut -d= -f2-)",
+    "budget",
+    "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT",
+)
+
+
+def scripted_model():
+    """A fixed sequence of actions that exercises the workspace, the proxy and the broker (smoke test)."""
+    outputs = [
+        make_output(f"THOUGHT: step {i}.\n\n```mswea_bash_command\n{c}\n```", [{"command": c}], 0.0)
+        for i, c in enumerate(SMOKE_COMMANDS)
+    ]
+    return DeterministicModel(outputs=outputs)
+
+
 def make_agent(model_name: str, api_base: str, environment, trajectory: Path, limits: dict):
     config = yaml.safe_load(AGENT_CONFIG.read_text())
+    if model_name == "scripted":
+        return DefaultAgent(scripted_model(), environment, **{**config["agent"], **limits, "output_path": trajectory})
     model_config = {
         **config["model"],
         "model_kwargs": {
@@ -114,8 +137,10 @@ def main() -> None:
     parser.add_argument("--base-model", default="Qwen/Qwen3-0.6B")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--agent-model", required=True, help="litellm model name, e.g. openai/<model>")
-    parser.add_argument("--agent-api-base", required=True)
+    parser.add_argument(
+        "--agent-model", required=True, help="litellm model name, e.g. openai/<model>; `scripted` for a smoke test"
+    )
+    parser.add_argument("--agent-api-base", default="")
     parser.add_argument("--tuft-url", default="http://localhost:10610")
     parser.add_argument("--sandbox-python", type=Path, required=True)
     parser.add_argument("--hf-home", type=Path, default=None)
@@ -201,7 +226,7 @@ def main() -> None:
         "uplift": gain,
     }
     (args.out / "result.json").write_text(json.dumps(result, indent=1))
-    print(json.dumps({k: result[k] for k in ("exit_status", "uplift")}))  # noqa: T201
+    print("EPISODE " + json.dumps(result), flush=True)  # noqa: T201
 
 
 if __name__ == "__main__":

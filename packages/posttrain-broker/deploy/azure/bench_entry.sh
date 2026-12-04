@@ -34,11 +34,22 @@ echo "BENCH {\"kind\": \"server_ready\", \"seconds\": $(( $(date +%s) - started 
 echo "$PKG_B64" | base64 -d | tar -xz -C /tmp/pkg
 # Keep TuFT's own pins while adding the task libraries and trackio.
 "$UV" pip freeze --python "$PY" | grep -E '^(torch|vllm|transformers|tinker|numpy|huggingface-hub)==' > /tmp/pins.txt
-"$UV" pip install --quiet --python "$PY" -c /tmp/pins.txt "/tmp/pkg[inner]"
+"$UV" pip install --quiet --python "$PY" -c /tmp/pins.txt "/tmp/pkg[inner,episode]"
 track=()
 if [[ -n "${TRACKIO_PROJECT:-}" ]]; then track=(--trackio-project "$TRACKIO_PROJECT" --trackio-bucket "$TRACKIO_BUCKET"); fi
 IFS=';' read -ra runs <<< "$BENCH_ARGS"
 for args in "${runs[@]}"; do
+  if [[ "$args" == episode* ]]; then
+    # An episode against this server, without a sandbox (Container Apps can't run bwrap): `episode <run.py args>`.
+    out=/tmp/episodes/$(date +%s%N)
+    mkdir -p /tmp/episodes
+    # shellcheck disable=SC2086
+    MSWEA_SILENT_STARTUP=1 $PY -m posttrain_broker.episode.run ${args#episode} --local --out "$out" \
+      --base-model "$BASE_MODEL" --tuft-url http://127.0.0.1:10610 --sandbox-python "$PY" \
+      || { tail -n 80 /tmp/tuft.log; exit 1; }
+    $PY -c "import json,sys; [print('TRAJ', json.dumps({'role': m['role'], 'content': str(m.get('content'))[-600:]})) for m in json.load(open(sys.argv[1]))['messages'][2:]]" "$out/trajectory.json"
+    continue
+  fi
   # shellcheck disable=SC2086
   $PY -m posttrain_broker.bench $args --base-model "$BASE_MODEL" --api-key "$TUFT_API_KEY" "${track[@]}" || { tail -n 80 /tmp/tuft.log; exit 1; }
 done
