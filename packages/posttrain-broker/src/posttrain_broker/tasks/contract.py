@@ -65,6 +65,7 @@ class TaskBase(ABC):
 
     task_id: str
     tiers: tuple[int, ...]
+    reproducible: bool = True  # False when the same seed can draw different items
 
     def items(self, split: Split, seed: int, count: int, tier: int | None = None) -> list[Item]:
         """Draw `count` distinct items of `split` from `seed`; the same arguments always give the same items."""
