@@ -3,6 +3,7 @@
 #   TUFT_CONFIG_B64  base64 TuFT config      TUFT_API_KEY  key listed in its authorized_users
 #   PKG_B64          base64 tar.gz of packages/posttrain-broker
 #   BENCH_ARGS       arguments for the benchmark runs, ';'-separated (one run per entry)
+#   BASE_MODEL       the model the server loads and the benchmark uses
 #   TRACKIO_PROJECT, TRACKIO_BUCKET, HF_TOKEN   where the runs are logged (optional)
 set -euo pipefail
 TUFT_VERSION=${TUFT_VERSION:-0.2.2}
@@ -36,6 +37,6 @@ if [[ -n "${TRACKIO_PROJECT:-}" ]]; then track=(--trackio-project "$TRACKIO_PROJ
 IFS=';' read -ra runs <<< "$BENCH_ARGS"
 for args in "${runs[@]}"; do
   # shellcheck disable=SC2086
-  $PY -m posttrain_broker.bench $args --api-key "$TUFT_API_KEY" "${track[@]}" || { tail -n 80 /tmp/tuft.log; exit 1; }
+  $PY -m posttrain_broker.bench $args --base-model "$BASE_MODEL" --api-key "$TUFT_API_KEY" "${track[@]}" || { tail -n 80 /tmp/tuft.log; exit 1; }
 done
 echo "BENCH {\"kind\": \"done\", \"seconds\": $(( $(date +%s) - started ))}"

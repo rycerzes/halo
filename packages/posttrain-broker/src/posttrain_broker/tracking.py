@@ -30,7 +30,7 @@ class Tracker:
     def upload(self) -> None:
         for run in self._runs:
             run.finish()
-        if self.project is not None and self.bucket_id is not None:
+        if self._runs and self.bucket_id is not None:
             bucket_storage.create_bucket_if_not_exists(self.bucket_id, private=True)
             bucket_storage.upload_project_to_bucket(self.project, self.bucket_id)
 

@@ -8,7 +8,7 @@ set -euo pipefail
 RG=${1:?resource group}
 ENV_NAME=${2:?container apps environment}
 JOB=${3:?job name}
-MODEL=${4:?base model}
+export MODEL=${4:?base model}
 export BENCH_ARGS=${5:?bench args}
 export BENCH_ARGS="$BENCH_ARGS"
 export TRACKIO_BUCKET=${TRACKIO_BUCKET:-rycerzes/posttrain-inner-runs}
@@ -58,6 +58,7 @@ spec = {
                     {"name": "TUFT_API_KEY", "secretRef": "tuftkey"},
                     {"name": "ENTRY_B64", "value": env["ENTRY_B64"]},
                     {"name": "BENCH_ARGS", "value": env["BENCH_ARGS"]},
+                    {"name": "BASE_MODEL", "value": env["MODEL"]},
                     {"name": "HF_TOKEN", "secretRef": "hftoken"},
                     *(
                         [{"name": "TRACKIO_PROJECT", "value": env["TRACKIO_PROJECT"]},
