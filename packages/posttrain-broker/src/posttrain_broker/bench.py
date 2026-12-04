@@ -12,12 +12,13 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from typing import get_args
 
 import tinker
 
 from posttrain_broker.inner_run import InnerRun, evaluate_sampler
-from posttrain_broker.tasks import TASKS
-from posttrain_broker.tools import RunConfig
+from posttrain_broker.tasks import SCREENABLE, TASKS
+from posttrain_broker.tools import LossFn, RunConfig
 from posttrain_broker.tracking import Tracker
 
 
@@ -31,7 +32,7 @@ def _screen(service, args, tracker: Tracker) -> None:
     run = tracker.run(f"screen-{args.base_model.split('/')[-1]}-{args.max_tokens}tok", "screen", vars(args))
     step = 0
     for task_id in args.tasks:
-        task = TASKS[task_id]
+        task = SCREENABLE[task_id]
         for tier in task.tiers:
             shown = []
 
@@ -77,9 +78,10 @@ def _screen(service, args, tracker: Tracker) -> None:
 
 
 def _train_and_score(service, args, task_id: str, tier, learning_rate: float, seed: int, tracker: Tracker) -> None:
-    config = RunConfig(learning_rate=learning_rate, tier=tier, max_tokens=args.max_tokens)
-    run = InnerRun(service, args.base_model, TASKS[task_id], config, seed=seed)
-    name = f"{task_id}-t{tier}-lr{learning_rate:g}-s{seed}"
+    config = RunConfig(learning_rate=learning_rate, tier=tier, max_tokens=args.max_tokens, loss_fn=args.loss_fn)
+    run = InnerRun(service, args.base_model, SCREENABLE[task_id], config, seed=seed)
+    loss = "" if args.loss_fn == "importance_sampling" else f"-{args.loss_fn}"
+    name = f"{task_id}-t{tier}-lr{learning_rate:g}{loss}-s{seed}"
     tracked = tracker.run(name, f"{args.mode}-{task_id}", asdict(config))
     for _ in range(args.steps):
         stats = run.train_step()
@@ -87,8 +89,32 @@ def _train_and_score(service, args, task_id: str, tier, learning_rate: float, se
         if tracked is not None:
             tracked.log({k: v for k, v in asdict(stats).items() if v is not None and k != "step"}, step=stats.step)
     split = "hidden" if args.mode == "calibrate" else "dev"
-    result = run.evaluate(split, args.eval_items, seed=0)
-    _emit("eval_after", run=name, task=task_id, tier=tier, learning_rate=learning_rate, seed=seed, **asdict(result))
+    shown = []
+
+    def record(item, completion, grade):
+        if len(shown) < args.samples:
+            shown.append(1)
+            _emit(
+                "eval_sample",
+                run=name,
+                answer=item.answer[:120],
+                completion_tail=completion[-300:],
+                completion_chars=len(completion),
+                correct=grade.correct,
+                format=grade.format,
+            )
+
+    result = run.evaluate(split, args.eval_items, seed=0, record=record)
+    _emit(
+        "eval_after",
+        run=name,
+        task=task_id,
+        tier=tier,
+        learning_rate=learning_rate,
+        loss_fn=args.loss_fn,
+        seed=seed,
+        **asdict(result),
+    )
     if tracked is not None:
         tracked.log({f"{split}/accuracy": result.accuracy, f"{split}/partial": result.partial}, step=args.steps)
 
@@ -96,7 +122,7 @@ def _train_and_score(service, args, task_id: str, tier, learning_rate: float, se
 def _base_hidden(service, args, task_id: str, tier) -> None:
     base = service.create_sampling_client(base_model=args.base_model)
     result = evaluate_sampler(
-        base, base.get_tokenizer(), TASKS[task_id], "hidden", args.eval_items, 0, args.max_tokens, tier=tier
+        base, base.get_tokenizer(), SCREENABLE[task_id], "hidden", args.eval_items, 0, args.max_tokens, tier=tier
     )
     _emit("base_hidden", task=task_id, tier=tier, **asdict(result))
 
@@ -108,7 +134,10 @@ def main() -> None:
     parser.add_argument("--api-key", required=True)
     parser.add_argument("--base-model", default="Qwen/Qwen3-0.6B")
     parser.add_argument(
-        "--tasks", nargs="+", default=sorted(TASKS), help="screen/calibrate: families, as id or id:tier"
+        "--tasks",
+        nargs="+",
+        default=sorted(TASKS),
+        help="screen/calibrate: families, as id or id:tier; screen also takes held-out candidates",
     )
     parser.add_argument("--task", default="rg_strings", choices=sorted(TASKS), help="rl: family to train")
     parser.add_argument("--tier", type=int, default=None)
@@ -118,9 +147,20 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=6, help="calibrate: runs at once on the server")
     parser.add_argument("--steps", type=int, default=5)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
+    parser.add_argument(
+        "--loss-fn",
+        default="importance_sampling",
+        choices=get_args(LossFn),
+        help="rl/calibrate: cross_entropy trains on the samples that beat their group mean (rejection-sampled SFT)",
+    )
     parser.add_argument("--eval-items", type=int, default=100)
     parser.add_argument("--max-tokens", type=int, default=512)
-    parser.add_argument("--samples", type=int, default=0, help="screen: completions shown per family and tier")
+    parser.add_argument(
+        "--samples",
+        type=int,
+        default=0,
+        help="completions shown per screened family and tier, or per calibrated run after training",
+    )
     parser.add_argument("--trackio-project", default=None)
     parser.add_argument("--trackio-bucket", default=None)
     args = parser.parse_args()
