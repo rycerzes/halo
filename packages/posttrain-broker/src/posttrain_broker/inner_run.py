@@ -69,6 +69,18 @@ def _tensor(values: list[float] | list[int], dtype: type) -> types.TensorData:
     return types.TensorData.from_numpy(np.asarray(values, dtype=dtype))
 
 
+def chat_prompt(tokenizer, text: str) -> types.ModelInput:
+    """Render one user turn with the generation prompt and thinking off, then encode it.
+
+    Rendering to text first keeps the result a token list on every transformers version (5.x returns a dict from
+    `apply_chat_template(tokenize=True)`).
+    """
+    rendered = tokenizer.apply_chat_template(
+        [{"role": "user", "content": text}], add_generation_prompt=True, enable_thinking=False, tokenize=False
+    )
+    return types.ModelInput.from_ints(tokenizer.encode(rendered, add_special_tokens=False))
+
+
 class InnerRun:
     """One LoRA run of `task` on `base_model`, driven step by step with a `RunConfig`."""
 
@@ -92,13 +104,7 @@ class InnerRun:
         self.history: list[StepStats] = []
 
     def _prompt(self, item: Item) -> types.ModelInput:
-        tokens = self.tokenizer.apply_chat_template(
-            [{"role": "user", "content": item.prompt}],
-            add_generation_prompt=True,
-            enable_thinking=False,
-            tokenize=True,
-        )
-        return types.ModelInput.from_ints(list(tokens))
+        return chat_prompt(self.tokenizer, item.prompt)
 
     def _sampling_params(self, temperature: float) -> types.SamplingParams:
         return types.SamplingParams(
@@ -225,17 +231,9 @@ def evaluate_sampler(
     params = types.SamplingParams(
         max_tokens=max_tokens, temperature=0.0, stop=[tokenizer.eos_token] if tokenizer.eos_token else None
     )
-    futures = []
-    for item in items:
-        tokens = tokenizer.apply_chat_template(
-            [{"role": "user", "content": item.prompt}],
-            add_generation_prompt=True,
-            enable_thinking=False,
-            tokenize=True,
-        )
-        futures.append(
-            sampler.sample(prompt=types.ModelInput.from_ints(list(tokens)), num_samples=1, sampling_params=params)
-        )
+    futures = [
+        sampler.sample(prompt=chat_prompt(tokenizer, i.prompt), num_samples=1, sampling_params=params) for i in items
+    ]
     grades = [
         task.grade(item, tokenizer.decode(list(f.result().sequences[0].tokens), skip_special_tokens=True))
         for item, f in zip(items, futures, strict=True)

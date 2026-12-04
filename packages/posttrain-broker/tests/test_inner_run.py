@@ -22,8 +22,13 @@ class _Tokenizer:
 
     eos_token = "\x00"
 
-    def apply_chat_template(self, messages, **_):
-        return [ord(c) for c in messages[0]["content"]]
+    def apply_chat_template(self, messages, tokenize=True, **_):
+        if tokenize:
+            raise AssertionError("transformers 5 returns a dict here; render to text and encode instead")
+        return messages[0]["content"]
+
+    def encode(self, text, add_special_tokens=True):
+        return [ord(c) for c in text]
 
     def decode(self, tokens, skip_special_tokens=True):
         return "".join(chr(t) for t in tokens)
