@@ -1,0 +1,256 @@
+"""The trusted side of an episode: a metered TuFT proxy and the broker API, each on its own Unix socket.
+
+The agent's sandbox has no network. Its `tinker` client reaches TuFT only through the proxy, which swaps the
+sandbox's placeholder key for the real one, lets through only the endpoints a training script needs, and charges
+optimizer steps, sampled sequences and new training runs against the episode budget. The broker API serves
+`dev_eval` (aggregate dev scores, a fixed number of calls) and `submit`. The hidden split never leaves this
+process.
+"""
+
+import json
+import socketserver
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+
+ALLOWED_TUFT_PATHS = frozenset(
+    {
+        "/api/v1/healthz",
+        "/api/v1/get_server_capabilities",
+        "/api/v1/client/config",
+        "/api/v1/client/dynamic_config",
+        "/api/v1/create_session",
+        "/api/v1/session_heartbeat",
+        "/api/v1/create_model",
+        "/api/v1/create_sampling_session",
+        "/api/v1/get_info",
+        "/api/v1/asample",
+        "/api/v1/forward",
+        "/api/v1/forward_backward",
+        "/api/v1/optim_step",
+        "/api/v1/save_weights",
+        "/api/v1/save_weights_for_sampler",
+        "/api/v1/load_weights",
+        "/api/v1/weights_info",
+        "/api/v1/retrieve_future",
+        "/api/v1/unload_model",
+        "/api/v1/telemetry",
+    }
+)
+_HOP_BY_HOP = frozenset(
+    {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding", "host", "x-api-key"}
+)
+
+
+@dataclass(frozen=True)
+class Budget:
+    """What one episode may spend on the inner service."""
+
+    optim_steps: int = 60
+    sampled_sequences: int = 20000
+    training_runs: int = 4
+    dev_evals: int = 8
+    wall_seconds: int = 1800
+
+
+@dataclass
+class Usage:
+    optim_steps: int = 0
+    sampled_sequences: int = 0
+    training_runs: int = 0
+    dev_evals: int = 0
+
+
+class Meter:
+    """Thread-safe usage counters checked against a `Budget`."""
+
+    def __init__(self, budget: Budget):
+        self.budget = budget
+        self.usage = Usage()
+        self.started = time.monotonic()
+        self._lock = threading.Lock()
+
+    def charge(self, kind: str, amount: int = 1) -> bool:
+        """Add `amount` to `kind` if it fits in the budget; return whether it did."""
+        with self._lock:
+            used = getattr(self.usage, kind)
+            if used + amount > getattr(self.budget, kind):
+                return False
+            setattr(self.usage, kind, used + amount)
+            return True
+
+    def status(self) -> dict:
+        with self._lock:
+            used = asdict(self.usage)
+        elapsed = int(time.monotonic() - self.started)
+        remaining = {k: getattr(self.budget, k) - v for k, v in used.items()}
+        remaining["wall_seconds"] = max(0, self.budget.wall_seconds - elapsed)
+        return {"used": used, "remaining": remaining}
+
+
+def _metered(path: str, body: bytes) -> tuple[str, int] | None:
+    if path == "/api/v1/optim_step":
+        return "optim_steps", 1
+    if path == "/api/v1/create_model":
+        return "training_runs", 1
+    if path == "/api/v1/asample":
+        try:
+            return "sampled_sequences", max(1, int(json.loads(body or b"{}").get("num_samples", 1)))
+        except (ValueError, TypeError, AttributeError):
+            return "sampled_sequences", 1
+    return None
+
+
+class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class _JSONHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def address_string(self) -> str:
+        return "sandbox"
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        pass
+
+    def _body(self) -> bytes:
+        length = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(length) if length else b""
+
+    def _send(self, status: int, payload: dict | bytes, headers: dict | None = None) -> None:
+        data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        self.send_response(status)
+        for key, value in (headers or {"Content-Type": "application/json"}).items():
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def tuft_proxy_handler(
+    tuft_url: str, api_key: str, meter: Meter, client: httpx.Client | None = None
+) -> type[BaseHTTPRequestHandler]:
+    client = client or httpx.Client(base_url=tuft_url, timeout=httpx.Timeout(600.0, connect=30.0))
+
+    class Handler(_JSONHandler):
+        def _proxy(self) -> None:
+            path = urlsplit(self.path).path
+            body = self._body()
+            if path not in ALLOWED_TUFT_PATHS:
+                self._send(403, {"error": "forbidden", "message": f"{path} is not available in this episode"})
+                return
+            charge = _metered(path, body)
+            if charge is not None and not meter.charge(*charge):
+                self._send(
+                    429,
+                    {"error": "budget_exhausted", "message": f"no {charge[0]} left in this episode"},
+                    {"Content-Type": "application/json", "x-should-retry": "false"},
+                )
+                return
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in _HOP_BY_HOP}
+            headers["X-API-Key"] = api_key
+            try:
+                response = client.request(self.command, self.path, content=body, headers=headers)
+            except httpx.HTTPError as error:
+                self._send(502, {"error": "upstream", "message": str(error)})
+                return
+            passed = {k: v for k, v in response.headers.items() if k.lower() not in _HOP_BY_HOP}
+            self._send(response.status_code, response.content, passed)
+
+        do_GET = do_POST = do_PUT = do_DELETE = _proxy  # noqa: N815
+
+    return Handler
+
+
+@dataclass
+class Submission:
+    sampler_path: str
+    report: str
+    at_seconds: float
+
+
+@dataclass
+class BrokerState:
+    """What the broker API needs from the episode: the meter and how to score a sampler on dev."""
+
+    meter: Meter
+    dev_eval: Callable[[str], dict]
+    submissions: list[Submission] = field(default_factory=list)
+
+
+def broker_handler(state: BrokerState) -> type[BaseHTTPRequestHandler]:
+    class Handler(_JSONHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if urlsplit(self.path).path == "/status":
+                self._send(200, state.meter.status())
+            else:
+                self._send(404, {"error": "not_found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urlsplit(self.path).path
+            try:
+                request = json.loads(self._body() or b"{}")
+            except ValueError:
+                self._send(400, {"error": "invalid_json"})
+                return
+            sampler_path = str(request.get("sampler_path", ""))
+            if path in ("/dev_eval", "/submit") and not sampler_path.startswith("tinker://"):
+                self._send(400, {"error": "invalid_argument", "message": "sampler_path must be a tinker:// path"})
+                return
+            if path == "/dev_eval":
+                if not state.meter.charge("dev_evals"):
+                    self._send(429, {"error": "budget_exhausted", "message": "no dev evaluations left"})
+                    return
+                try:
+                    result = state.dev_eval(sampler_path)
+                except Exception as error:  # the agent sees the failure as data
+                    self._send(400, {"error": "eval_failed", "message": str(error)[:500]})
+                    return
+                self._send(200, {**result, **state.meter.status()})
+            elif path == "/submit":
+                started = state.meter.started
+                state.submissions.append(
+                    Submission(sampler_path, str(request.get("report", ""))[:20000], time.monotonic() - started)
+                )
+                self._send(200, {"submitted": sampler_path, "note": "the last submission before the end counts"})
+            else:
+                self._send(404, {"error": "not_found"})
+
+    return Handler
+
+
+class Servers:
+    """Run the TuFT proxy and the broker API on Unix sockets in `socket_dir` until `close()`."""
+
+    def __init__(
+        self, socket_dir: Path, tuft_url: str, api_key: str, state: BrokerState, client: httpx.Client | None = None
+    ):
+        socket_dir.mkdir(parents=True, exist_ok=True)
+        self.tuft_socket = socket_dir / "tuft.sock"
+        self.broker_socket = socket_dir / "broker.sock"
+        for path in (self.tuft_socket, self.broker_socket):
+            path.unlink(missing_ok=True)
+        self._servers = [
+            UnixHTTPServer(str(self.tuft_socket), tuft_proxy_handler(tuft_url, api_key, state.meter, client)),
+            UnixHTTPServer(str(self.broker_socket), broker_handler(state)),
+        ]
+        for path in (self.tuft_socket, self.broker_socket):
+            path.chmod(0o666)
+        self._threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in self._servers]
+        for thread in self._threads:
+            thread.start()
+
+    def close(self) -> None:
+        for server in self._servers:
+            server.shutdown()
+            server.server_close()
+        for path in (self.tuft_socket, self.broker_socket):
+            path.unlink(missing_ok=True)
