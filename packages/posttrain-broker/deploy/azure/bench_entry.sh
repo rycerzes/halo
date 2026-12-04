@@ -1,10 +1,19 @@
-# Entry script of the Azure Container Apps benchmark job (stock TuFT image). Reads from the environment:
+# Entry script of the Azure Container Apps benchmark job. Installs TuFT into its own venv at start (the published
+# TuFT image keeps its venv under /root and Container Apps runs it as a non-root user). Reads from the environment:
 #   TUFT_CONFIG_B64  base64 TuFT config      TUFT_API_KEY  key listed in its authorized_users
 #   PKG_B64          base64 tar.gz of packages/posttrain-broker
 #   BENCH_ARGS       arguments for the benchmark runs, ';'-separated (one run per entry)
 set -euo pipefail
-PY=/root/.tuft/venv/bin/python
-nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
+TUFT_VERSION=${TUFT_VERSION:-0.2.2}
+VENV=/tmp/tuft-venv
+PY=$VENV/bin/python
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || echo "nvidia-smi not in image"
+started=$(date +%s)
+python3 -m pip install --quiet --user uv
+UV="$(python3 -m site --user-base)/bin/uv"
+"$UV" venv --quiet --python 3.12 "$VENV"
+"$UV" pip install --quiet --python "$PY" "tuft==$TUFT_VERSION"
+echo "BENCH {\"kind\": \"install\", \"seconds\": $(( $(date +%s) - started ))}"
 echo "$TUFT_CONFIG_B64" | base64 -d > /tmp/tuft_config.yaml
 mkdir -p /tmp/ckpt /tmp/pkg
 started=$(date +%s)
@@ -18,9 +27,8 @@ until curl -sf http://127.0.0.1:10610/api/v1/healthz > /dev/null; do
 done
 echo "BENCH {\"kind\": \"server_ready\", \"seconds\": $(( $(date +%s) - started ))}"
 echo "$PKG_B64" | base64 -d | tar -xz -C /tmp/pkg
-# --no-deps: the image's tinker and numpy are the versions TuFT pins.
-UV=$(command -v uv || echo /root/.local/bin/uv)
-"$UV" pip install --python "$PY" --no-deps /tmp/pkg > /dev/null
+# --no-deps: tinker and numpy stay at the versions TuFT pins.
+"$UV" pip install --quiet --python "$PY" --no-deps /tmp/pkg
 IFS=';' read -ra runs <<< "$BENCH_ARGS"
 for args in "${runs[@]}"; do
   # shellcheck disable=SC2086

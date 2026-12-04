@@ -42,7 +42,7 @@ spec = {
         "template": {
             "containers": [{
                 "name": "bench",
-                "image": "ghcr.io/agentscope-ai/tuft:0.2.2",
+                "image": "docker.io/library/python:3.12-bookworm",
                 "command": ["bash", "-c", 'echo "$ENTRY_B64" | base64 -d > /tmp/entry.sh && exec bash /tmp/entry.sh'],
                 "env": [
                     {"name": "TUFT_CONFIG_B64", "secretRef": "tuftcfg"},
