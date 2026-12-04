@@ -176,6 +176,15 @@ def test_evaluate_returns_aggregates_and_refuses_unknown_split():
         evaluate_sampler(sampler, _Tokenizer(), task, "test", 10, seed=0, max_tokens=64)
 
 
+def test_inner_run_evaluates_at_its_training_tier():
+    task = TASKS["string_transform"]
+    service = _Service(task)
+    inner = InnerRun(service, "fake", task, RunConfig(tier=2), seed=1)
+    service.sampler.remember(task.items("hidden", seed=0, count=8, tier=2))
+    result = inner.evaluate("hidden", 8, seed=0)
+    assert (result.items, result.accuracy) == (8, 1.0)
+
+
 def test_evaluate_record_sees_every_item_without_changing_the_aggregate():
     task = TASKS["string_transform"]
     sampler = _Sampler(task)

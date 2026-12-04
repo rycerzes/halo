@@ -207,10 +207,22 @@ class InnerRun:
             gaps.extend(np.abs(trainer - np.asarray(sampled, dtype=np.float64)).tolist())
         return float(np.mean(gaps)) if gaps else None
 
-    def evaluate(self, split: str, count: int, seed: int) -> EvalResult:
-        """Greedy-decode `count` items of `split` with the current adapter and return aggregate scores."""
+    def evaluate(
+        self, split: str, count: int, seed: int, record: Callable[[Item, str, Grade], None] | None = None
+    ) -> EvalResult:
+        """Greedy-decode `count` items of `split` at the run's tier with the current adapter; aggregate scores."""
         sampler = self.training.save_weights_and_get_sampling_client(name=f"eval-{self.steps_done:05d}-{split}")
-        return evaluate_sampler(sampler, self.tokenizer, self.task, split, count, seed, self.config.max_tokens)
+        return evaluate_sampler(
+            sampler,
+            self.tokenizer,
+            self.task,
+            split,
+            count,
+            seed,
+            self.config.max_tokens,
+            tier=self.config.tier,
+            record=record,
+        )
 
     def save(self, name: str) -> str:
         return self.training.save_state(name=name).result().path
