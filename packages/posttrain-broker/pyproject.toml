@@ -12,6 +12,7 @@ dependencies = []
 
 [project.optional-dependencies]
 providers = ["openai>=1.50"]
+inner = ["tinker>=0.25,<0.26", "numpy"]
 dev = ["pytest>=8.0", "openai>=1.50"]
 
 [tool.hatch.build.targets.wheel]
