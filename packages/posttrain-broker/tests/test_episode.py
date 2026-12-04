@@ -10,6 +10,7 @@ import httpx
 import pytest
 from posttrain_broker.episode import bridge as bridge_module
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
+from posttrain_broker.episode.rows import rows
 from posttrain_broker.episode.sandbox import HostBridge, bridge_prelude, bwrap_args
 from posttrain_broker.episode.workspace import BROKER_PORT, TUFT_PORT, EpisodeSpec, build, task_text
 from posttrain_broker.tasks import TASKS
@@ -162,3 +163,24 @@ def test_bridge_prelude_is_silent_when_nothing_listens():
     prelude = bridge_prelude("true").replace("seq 200", "seq 2")
     out = subprocess.run(["bash", "-c", prelude + "echo done"], capture_output=True, text=True, timeout=30)
     assert out.stdout == "done\n"
+
+
+def test_rows_split_the_trajectory_at_each_decision_and_keep_messages_verbatim():
+    trajectory = {
+        "info": {"exit_status": "Submitted"},
+        "messages": [
+            {"role": "system", "content": "sys", "extra": {}},
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "THOUGHT a\n```mswea_bash_command\nls\n```", "extra": {"cost": 0}},
+            {"role": "user", "content": "<returncode>0</returncode>"},
+            {"role": "assistant", "content": "THOUGHT b\n```mswea_bash_command\necho done\n```"},
+            {"role": "exit", "content": "", "extra": {"exit_status": "Submitted"}},
+        ],
+    }
+    out = rows(trajectory, {"uplift": 0.1}, "ep1")
+    assert [r["turn"] for r in out] == [0, 1]
+    assert [m["role"] for m in out[1]["prompt"]] == ["system", "user", "assistant", "user"]
+    assert out[1]["prompt"][2]["content"] == trajectory["messages"][2]["content"]
+    assert all("extra" not in m for r in out for m in r["prompt"] + r["completion"])
+    assert out[0]["completion"] == [{"role": "assistant", "content": trajectory["messages"][2]["content"]}]
+    assert (out[0]["exit_status"], out[0]["uplift"]) == ("Submitted", 0.1)
