@@ -182,7 +182,10 @@ class LocalBridgeEnvironment(LocalEnvironment):
         super().__init__(config_class=LocalEnvironmentConfig, cwd=str(workspace), env=env, timeout=timeout)
 
     def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
-        """Run the command in bash, as the bwrap sandbox does; mini-swe-agent's local environment uses /bin/sh,
-        which is dash on Debian and fails on bash syntax the agent writes."""
-        command = "exec bash -c " + shlex.quote(action.get("command", ""))
+        """Run the command in bash, as the bwrap sandbox does (mini-swe-agent's local environment uses /bin/sh,
+        which is dash on Debian), with only the workspace's variables: the host's environment holds the operator's
+        keys, and an agent that runs `env` would otherwise print them into its trajectory and its model's prompt."""
+        variables = [f"{k}={v}" for k, v in self.config.env.items()] + ["LANG=C.UTF-8"]
+        command = "exec env -i " + " ".join(shlex.quote(v) for v in variables)
+        command += " bash -c " + shlex.quote(action.get("command", ""))
         return super().execute({**action, "command": command}, cwd, timeout=timeout)

@@ -322,3 +322,11 @@ def test_python_prefixes_follow_the_executables_symlink_chain(tmp_path):
     prefixes = python_prefixes(venv_bin / "python")
     assert str(tmp_path / "pythons" / "cpython-3.12") in prefixes
     assert str(tmp_path / "venv") in prefixes
+
+
+def test_local_mode_hides_the_hosts_environment_from_the_agent(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPERATOR_SECRET_FOR_TEST", "s3cr3t-value")
+    env = LocalBridgeEnvironment(workspace=tmp_path, python=Path(sys.executable), base_model="m", timeout=30)
+    out = env.execute({"command": "env; echo PB_BASE_MODEL=$PB_BASE_MODEL"})
+    assert "s3cr3t-value" not in out["output"]
+    assert "PB_BASE_MODEL=m" in out["output"] and "TINKER_API_KEY=tml-sandbox" in out["output"]

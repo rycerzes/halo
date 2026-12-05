@@ -14,6 +14,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 key="tml-$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
 export TUFT_KEY=$key
+# A changed secret alone does not roll a new revision, so the running server would keep the old key. The key's hash
+# in the template forces a new revision whenever the key changes.
+export KEY_ID=$(printf '%s' "$key" | shasum -a 256 | cut -c1-12)
 MAX_LORAS=${MAX_LORAS:-32}
 export CONFIG_B64=$( { sed -e "s#Qwen/Qwen3-0.6B#$MODEL#g" -e "s#max_loras: 8#max_loras: $MAX_LORAS#" "$here/tuft_bench_config.yaml"; printf 'authorized_users:\n  %s: posttrain-broker\n' "$key"; } | base64 | tr -d '\n')
 export ENTRY_B64=$(base64 < "$here/tuft_service_entry.sh" | tr -d '\n')
@@ -44,6 +47,7 @@ spec = {
                 "env": [
                     {"name": "TUFT_CONFIG_B64", "secretRef": "tuftcfg"},
                     {"name": "ENTRY_B64", "value": env["ENTRY_B64"]},
+                    {"name": "TUFT_KEY_ID", "value": env["KEY_ID"]},
                 ],
                 "resources": {"cpu": 24, "memory": "220Gi"},
                 # Install plus model load takes a few minutes; allow up to 20 before the replica is restarted.
