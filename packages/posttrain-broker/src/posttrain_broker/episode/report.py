@@ -18,6 +18,8 @@ PRICES = {
     "thinkingmachines/Inkling-2-Small": (0.30e-6, 0.06e-6, 1.00e-6),
     "deepseek-ai/DeepSeek-V4-Pro-0813": (1.32e-6, 0.04e-6, 3.96e-6),
     "zai-org/GLM-5.4": (1.40e-6, 0.26e-6, 4.40e-6),
+    "moonshotai/Kimi-K3.1-Pro": (2.00e-6, 0.20e-6, 10.00e-6),
+    "MiniMaxAI/MiniMax-M3": (0.30e-6, 0.06e-6, 1.20e-6),
 }
 
 
