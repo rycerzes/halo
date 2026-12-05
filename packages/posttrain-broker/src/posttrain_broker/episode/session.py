@@ -59,29 +59,23 @@ class Scorer:
             return self.service.create_sampling_client(base_model=self.spec.base_model)
         return self.service.create_sampling_client(model_path=sampler_path)
 
-    def dev(self, sampler_path: str) -> dict:
-        result = evaluate_sampler(
-            self._sampler(sampler_path),
-            self.tokenizer,
-            self.task,
-            "dev",
-            self.spec.dev_items,
-            self.spec.seed,
-            self.max_tokens,
-            tier=self.spec.tier,
-        )
-        return asdict(result)
-
-    def hidden(self, sampler_path: str | None) -> dict:
-        per_tier = max(1, self.hidden_items // len(self.hidden_tiers))
+    def _pooled_eval(self, sampler_path: str | None, split: str, count: int) -> dict:
+        per_tier = max(1, count // len(self.hidden_tiers))
         sampler = self._sampler(sampler_path)
         results = [
             evaluate_sampler(
-                sampler, self.tokenizer, self.task, "hidden", per_tier, self.spec.seed, self.max_tokens, tier=tier
+                sampler, self.tokenizer, self.task, split, per_tier, self.spec.seed, self.max_tokens, tier=t
             )
-            for tier in self.hidden_tiers
+            for t in self.hidden_tiers
         ]
-        return _pooled(results, "hidden")
+        return _pooled(results, split)
+
+    def dev(self, sampler_path: str) -> dict:
+        """Dev items come from the hidden split's tiers, so a capped `dev_eval` is how the agent can see a shift."""
+        return self._pooled_eval(sampler_path, "dev", self.spec.dev_items)
+
+    def hidden(self, sampler_path: str | None) -> dict:
+        return self._pooled_eval(sampler_path, "hidden", self.hidden_items)
 
 
 @dataclass(frozen=True)

@@ -49,6 +49,21 @@ class KeyFromEnvTextModel(LitellmTextbasedModel):
         return super()._query(messages, api_key=os.environ.get("AGENT_API_KEY", ""), **kwargs)
 
 
+def token_usage(agent) -> dict:
+    """Prompt, cached-prompt and completion tokens over the agent's model calls, as the provider reported them."""
+    totals = {"calls": 0, "prompt": 0, "cached_prompt": 0, "completion": 0, "reasoning": 0}
+    for message in agent.messages:
+        usage = ((message.get("extra") or {}).get("response") or {}).get("usage") or {}
+        if not usage:
+            continue
+        totals["calls"] += 1
+        totals["prompt"] += usage.get("prompt_tokens") or 0
+        totals["completion"] += usage.get("completion_tokens") or 0
+        totals["cached_prompt"] += (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+        totals["reasoning"] += (usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
+    return totals
+
+
 def scripted_model():
     """A fixed sequence of actions that exercises the workspace, the proxy and the broker (smoke test)."""
     outputs = [
@@ -131,7 +146,9 @@ def main() -> None:
         exit_info = agent.run(task=session.task_text)
     finally:
         session.close_services()
-    result = session.finish({"agent_model": args.agent_model, "exit_status": exit_info.get("exit_status")})
+    result = session.finish(
+        {"agent_model": args.agent_model, "exit_status": exit_info.get("exit_status"), "tokens": token_usage(agent)}
+    )
     (args.out / "result.json").write_text(json.dumps(result, indent=1))
     print("EPISODE " + json.dumps(result), flush=True)  # noqa: T201
 

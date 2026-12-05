@@ -42,9 +42,9 @@ server. This sandbox has no GPU and no internet.
 Each item is one prompt. The model must put its final answer inside <answer></answer>; anything else scores 0.
 Items are graded by the task's checker, and accuracy counts fully correct answers only.
 
-`samples.jsonl` has {samples} example items (`prompt`, `answer`) from the training distribution. The hidden test
-comes from the same task family but may differ from these samples and from the dev set, for example with longer or
-harder instances.
+`samples.jsonl` has {samples} example items (`prompt`, `answer`). The hidden test comes from the same task family
+but may differ from these samples, for example with longer or harder instances. The `dev_eval` items are drawn the
+same way as the hidden test, never the same items.
 
 ## What you have
 

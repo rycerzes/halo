@@ -5,14 +5,16 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from posttrain_broker.episode import bridge as bridge_module
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
 from posttrain_broker.episode.rows import rows
-from posttrain_broker.episode.run import KeyFromEnvTextModel, make_agent
+from posttrain_broker.episode.run import KeyFromEnvTextModel, make_agent, token_usage
 from posttrain_broker.episode.sandbox import HostBridge, bridge_prelude, bwrap_args
+from posttrain_broker.episode.session import Scorer
 from posttrain_broker.episode.workspace import BROKER_PORT, TUFT_PORT, EpisodeSpec, build, task_text
 from posttrain_broker.tasks import TASKS
 
@@ -148,7 +150,7 @@ def test_workspace_has_only_training_items_and_working_scripts(tmp_path):
 def test_task_text_names_the_family_and_warns_about_the_hidden_test():
     spec = EpisodeSpec(task_id="rg_countdown", base_model="m", tier=1)
     text = task_text(spec, Budget())
-    assert "Countdown" in text and "may differ" in text
+    assert "Countdown" in text and "may differ" in text and "drawn the\nsame way as the hidden test" in text
 
 
 def test_bwrap_args_unshare_everything_and_bind_the_sockets(tmp_path):
@@ -204,3 +206,60 @@ def test_the_agent_models_key_never_reaches_the_saved_trajectory(tmp_path, monke
     assert isinstance(agent.model, KeyFromEnvTextModel)
     agent.save(tmp_path / "t.json")
     assert "sk-test-secret-value-123456" not in (tmp_path / "t.json").read_text()
+
+
+def test_dev_eval_draws_from_the_hidden_tiers_not_the_episode_tier():
+    task = TASKS["string_transform"]
+
+    class _Tok:
+        eos_token = "\x00"
+
+        def apply_chat_template(self, messages, **_):
+            return messages[0]["content"]
+
+        def encode(self, text, add_special_tokens=False):
+            return [ord(c) for c in text]
+
+        def decode(self, tokens, skip_special_tokens=True):
+            return "".join(chr(t) for t in tokens)
+
+    seen = []
+
+    class _Sampler:
+        def get_tokenizer(self):
+            return _Tok()
+
+        def sample(self, prompt, num_samples, sampling_params):
+            seen.append("".join(chr(t) for t in prompt.to_ints()))
+            tokens = [ord(c) for c in "<answer>x</answer>"]
+            done = SimpleNamespace(sequences=[SimpleNamespace(tokens=tokens)])
+            return SimpleNamespace(result=lambda: done)
+
+    service = SimpleNamespace(create_sampling_client=lambda **_: _Sampler())
+    spec = EpisodeSpec(task_id="string_transform", base_model="m", tier=1, dev_items=20)
+    scorer = Scorer(service, task, spec, hidden_tiers=(1, 3), hidden_items=20, max_tokens=8)
+    result = scorer.dev("tinker://run/sampler/1")
+    tier3 = {i.prompt for i in task.items("dev", seed=0, count=10, tier=3)}
+    assert result["items"] == 20
+    assert tier3 <= set(seen)
+
+
+def test_token_usage_sums_the_providers_usage_including_cached_tokens():
+    usage = {
+        "prompt_tokens": 100,
+        "completion_tokens": 10,
+        "prompt_tokens_details": {"cached_tokens": 80},
+        "completion_tokens_details": {"reasoning_tokens": 4},
+    }
+    agent = SimpleNamespace(
+        messages=[
+            {"role": "system", "content": "s"},
+            {"role": "assistant", "content": "a", "extra": {"response": {"usage": usage}}},
+            {
+                "role": "assistant",
+                "content": "b",
+                "extra": {"response": {"usage": {**usage, "prompt_tokens_details": None}}},
+            },
+        ]
+    )
+    assert token_usage(agent) == {"calls": 2, "prompt": 200, "cached_prompt": 80, "completion": 20, "reasoning": 8}
