@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=45", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openenv-posttrain-agent-env"
+version = "0.1.0"
+description = "OpenEnv environment: an agent post-trains a small model through a metered Tinker-style API, in a sandbox"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+dependencies = [
+    "openenv>=0.16.0",
+    "fastmcp>=4.0.10,<5.0.0",
+    "posttrain-broker[episode]",
+    "uvicorn>=0.24.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+server = "posttrain_agent_env.server.app:main"
+
+[tool.uv.sources]
+posttrain-broker = { path = "../posttrain-broker" }
+
+[tool.setuptools]
+include-package-data = true
+packages = ["posttrain_agent_env", "posttrain_agent_env.server"]
+package-dir = { "posttrain_agent_env" = ".", "posttrain_agent_env.server" = "server" }
+
+[tool.setuptools.package-data]
+posttrain_agent_env = ["**/*.yaml", "README.md"]
+
