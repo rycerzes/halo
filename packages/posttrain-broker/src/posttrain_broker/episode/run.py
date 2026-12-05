@@ -25,6 +25,7 @@ from posttrain_broker.episode.broker import Budget
 from posttrain_broker.episode.history import visible_history
 from posttrain_broker.episode.session import EpisodeSession, Infrastructure, SessionConfig
 from posttrain_broker.episode.workspace import TUFT_PORT
+from posttrain_broker.providers import PROVIDERS
 from posttrain_broker.tasks import SCREENABLE
 
 AGENT_CONFIG = Path(__file__).with_name("agent.yaml")
@@ -90,8 +91,28 @@ def scripted_model(observation_template: str):
     return DeterministicModel(outputs=outputs, observation_template=observation_template)
 
 
+def agent_endpoint(
+    provider_name: str | None, api_base: str, max_tokens: int | None, environ
+) -> tuple[str, int | None, str | None]:
+    """(API base, completion-token cap, key) for the agent's model. Without a provider the caller's API base is used
+    and the key stays in AGENT_API_KEY (key None); with one, its base, cap and key variable fill what is not given."""
+    if provider_name is None:
+        return api_base, max_tokens, None
+    provider = PROVIDERS[provider_name]
+    key = environ.get(provider.key_variable, "").strip()
+    if not key:
+        raise ValueError(f"--agent-provider {provider.name} needs {provider.key_variable}")
+    return api_base or provider.base_url, max_tokens or provider.max_tokens, key
+
+
 def make_agent(
-    model_name: str, api_base: str, environment, trajectory: Path, limits: dict, history_chars: int = HISTORY_CHARS
+    model_name: str,
+    api_base: str,
+    environment,
+    trajectory: Path,
+    limits: dict,
+    history_chars: int = HISTORY_CHARS,
+    max_tokens: int | None = None,
 ):
     config = yaml.safe_load(AGENT_CONFIG.read_text())
     if model_name == "scripted":
@@ -102,6 +123,7 @@ def make_agent(
         "model_kwargs": {
             **config["model"].get("model_kwargs", {}),
             "api_base": api_base,
+            **({"max_tokens": max_tokens} if max_tokens else {}),
         },
         "cost_tracking": "ignore_errors",
         "history_chars": history_chars,
@@ -122,7 +144,15 @@ def main() -> None:
     parser.add_argument(
         "--agent-model", required=True, help="litellm model name, e.g. openai/<model>; `scripted` for a smoke test"
     )
-    parser.add_argument("--agent-api-base", default="")
+    parser.add_argument(
+        "--agent-provider",
+        choices=sorted(PROVIDERS),
+        default=None,
+        help="where the agent model is served: sets its API base, and its key comes from the provider's variable "
+        "(e.g. DEEPINFRA_API_KEY) instead of AGENT_API_KEY",
+    )
+    parser.add_argument("--agent-api-base", default="", help="overrides the provider's API base")
+    parser.add_argument("--agent-max-tokens", type=int, default=None, help="default: the provider's, if it sets one")
     parser.add_argument("--tuft-url", default="http://localhost:10610")
     parser.add_argument("--sandbox-python", type=Path, required=True)
     parser.add_argument("--hf-home", type=Path, default=None)
@@ -139,6 +169,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    try:
+        api_base, max_tokens, key = agent_endpoint(
+            args.agent_provider, args.agent_api_base, args.agent_max_tokens, os.environ
+        )
+    except ValueError as error:
+        parser.error(str(error))
+    if key:
+        os.environ["AGENT_API_KEY"] = key  # read per request by KeyFromEnvTextModel; never enters the sandbox
     args.out.mkdir(parents=True, exist_ok=False)
     config = SessionConfig(
         task=args.task,
@@ -162,17 +200,23 @@ def main() -> None:
     try:
         agent = make_agent(
             args.agent_model,
-            args.agent_api_base,
+            api_base,
             session.environment,
             args.out / "trajectory.json",
             {"step_limit": args.step_limit, "wall_time_limit_seconds": args.wall_seconds},
             args.history_chars,
+            max_tokens,
         )
         exit_info = agent.run(task=session.task_text)
     finally:
         session.close_services()
     result = session.finish(
-        {"agent_model": args.agent_model, "exit_status": exit_info.get("exit_status"), "tokens": token_usage(agent)}
+        {
+            "agent_model": args.agent_model,
+            "agent_provider": args.agent_provider,
+            "exit_status": exit_info.get("exit_status"),
+            "tokens": token_usage(agent),
+        }
     )
     (args.out / "result.json").write_text(json.dumps(result, indent=1))
     print("EPISODE " + json.dumps(result), flush=True)  # noqa: T201

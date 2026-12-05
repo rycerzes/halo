@@ -9,6 +9,8 @@ def test_account_env_maps_one_person_and_splits_modal():
         "TOKEN_BREV_ALICE": "brev_k",
         "TOKEN_OPENROUTER_ALICE": " ",
         "TOKEN_NEBIUS_BOB": "nb",
+        "TOKEN_DEEPINFRA_ALICE": "di",
+        "TOKEN_TOGETHER_ALICE": "tg",
         "WHITECIRCLE_ENVIRONMENT_ID_ALICE": "env-1",
     }
     assert account_env("alice", environ) == {
@@ -16,6 +18,8 @@ def test_account_env_maps_one_person_and_splits_modal():
         "MODAL_TOKEN_SECRET": "as-2",
         "HF_TOKEN": "hf_x",
         "BREV_API_KEY": "brev_k",
+        "DEEPINFRA_API_KEY": "di",
+        "TOGETHER_API_KEY": "tg",
         "WHITECIRCLE_ENVIRONMENT_ID": "env-1",
     }
 

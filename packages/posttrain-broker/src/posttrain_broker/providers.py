@@ -1,8 +1,9 @@
 """Chat-completion providers for teacher and base-model episodes, all reached through the OpenAI API.
 
 `baseten` is Baseten's Model APIs; `azure_foundry` is Microsoft Foundry, whose `B10-*` deployments Baseten serves;
-`openrouter` and `nebius` (Token Factory) are the other partner APIs. Each provider reads its key from the standard
-variable named below. `account_env` maps the team's per-person `.env` entries onto those names.
+`openrouter` and `nebius` (Token Factory) are the other partner APIs. `deepinfra` and `together` serve models no
+partner API has (Muse Glimmer). Each provider reads its key from the standard variable named below, and
+`account_env` maps the team's per-person `.env` entries onto those names.
 """
 
 import argparse
@@ -24,6 +25,8 @@ class Provider:
     base_url: str
     key_variable: str
     partner: str
+    max_tokens: int | None = None
+    """Completion tokens to request when the provider's own default is too low for an agent turn, else None."""
 
 
 PROVIDERS = {
@@ -34,6 +37,9 @@ PROVIDERS = {
         Provider("azure_foundry", "", "AZURE_FOUNDRY_API_KEY", "baseten"),
         Provider("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "openrouter"),
         Provider("nebius", "https://api.tokenfactory.nebius.com/v1", "NEBIUS_API_KEY", "nebius"),
+        # DeepInfra's Muse Glimmer endpoint caps completions at 16,384 tokens (OpenRouter's listing, 2026-12-05).
+        Provider("deepinfra", "https://api.deepinfra.com/v1/openai", "DEEPINFRA_API_KEY", "", max_tokens=16384),
+        Provider("together", "https://api.together.xyz/v1", "TOGETHER_API_KEY", "", max_tokens=16384),
     )
 }
 
@@ -42,6 +48,8 @@ _ACCOUNT_KEYS = {
     "BASETEN": ("BASETEN_API_KEY",),
     "NEBIUS": ("NEBIUS_API_KEY",),
     "OPENROUTER": ("OPENROUTER_API_KEY",),
+    "DEEPINFRA": ("DEEPINFRA_API_KEY",),
+    "TOGETHER": ("TOGETHER_API_KEY",),
     "TAVILY": ("TAVILY_API_KEY",),
     "WHITECIRCLE": ("WHITECIRCLE_API_KEY",),
     "HUGGINGFACE": ("HF_TOKEN",),

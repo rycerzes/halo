@@ -16,7 +16,7 @@ from posttrain_broker.episode import report
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
 from posttrain_broker.episode.history import visible_history
 from posttrain_broker.episode.rows import rows
-from posttrain_broker.episode.run import KeyFromEnvTextModel, make_agent, token_usage
+from posttrain_broker.episode.run import KeyFromEnvTextModel, agent_endpoint, make_agent, token_usage
 from posttrain_broker.episode.sandbox import (
     HostBridge,
     LocalBridgeEnvironment,
@@ -495,3 +495,37 @@ def test_the_model_sees_and_the_rows_hold_the_same_trimmed_history(tmp_path, mon
     }
     last = rows(trajectory, None, "ep")[-1]
     assert last["prompt"] == seen[0]
+
+
+def test_agent_endpoint_takes_base_cap_and_key_from_the_provider():
+    environ = {"DEEPINFRA_API_KEY": "di-key", "NEBIUS_API_KEY": "nb-key"}
+    assert agent_endpoint(None, "http://x/v1", None, environ) == ("http://x/v1", None, None)
+    assert agent_endpoint("deepinfra", "", None, environ) == ("https://api.deepinfra.com/v1/openai", 16384, "di-key")
+    assert agent_endpoint("nebius", "", None, environ) == ("https://api.tokenfactory.nebius.com/v1", None, "nb-key")
+    assert agent_endpoint("deepinfra", "http://override/v1", 4096, environ) == ("http://override/v1", 4096, "di-key")
+    with pytest.raises(ValueError, match="TOGETHER_API_KEY"):
+        agent_endpoint("together", "", None, environ)
+
+
+def test_the_completion_cap_reaches_the_model_request(tmp_path):
+    class _Env:
+        def get_template_vars(self, **kwargs):
+            return kwargs
+
+        def serialize(self):
+            return {}
+
+    capped = make_agent("openai/m", "http://x/v1", _Env(), tmp_path / "t.json", {}, max_tokens=16384)
+    uncapped = make_agent("openai/m", "http://x/v1", _Env(), tmp_path / "u.json", {})
+    assert capped.model.config.model_kwargs["max_tokens"] == 16384
+    assert "max_tokens" not in uncapped.model.config.model_kwargs
+
+
+def test_cost_uses_the_providers_price_when_one_is_listed():
+    tokens = {"prompt": 1_000_000, "cached_prompt": 0, "completion": 1_000_000}
+    glimmer = {"agent_model": "openai/meta/muse-glimmer-30b", "agent_provider": "openrouter", "tokens": tokens}
+    lightning = {"agent_model": "openai/nvidia/Nemotron-3_5-Lightning", "agent_provider": "nebius", "tokens": tokens}
+    unknown = {"agent_model": "openai/meta/muse-glimmer-30b", "agent_provider": "deepinfra", "tokens": tokens}
+    assert report.episode_cost(glimmer) == pytest.approx(1.85)
+    assert report.episode_cost(lightning) == pytest.approx(0.30)
+    assert report.episode_cost(unknown) is None

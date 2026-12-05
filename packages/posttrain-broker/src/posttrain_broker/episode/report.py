@@ -21,15 +21,23 @@ PRICES = {
     "moonshotai/Kimi-K3.1-Pro": (2.00e-6, 0.20e-6, 10.00e-6),
     "MiniMaxAI/MiniMax-M3": (0.30e-6, 0.06e-6, 1.20e-6),
     "deepseek-ai/DeepSeek-V4.1-Flash-1017": (0.30e-6, 0.006e-6, 1.20e-6),
+    # No cached price is listed, so cached prompt tokens are charged at the full price.
+    "nvidia/Nemotron-3_5-Lightning": (0.06e-6, 0.06e-6, 0.24e-6),
+}
+# Prices on other providers, keyed `<provider>/<model id>`. OpenRouter routes Muse Glimmer to DeepInfra
+# (0.30/1.20 per 1M) or Together (0.35/1.50); the higher price is used so a total is never low. Read 2026-12-05.
+PROVIDER_PRICES = {
+    "openrouter/meta/muse-glimmer-30b": (0.35e-6, 0.35e-6, 1.50e-6),
 }
 
 
 def episode_cost(result: dict) -> float | None:
     model = (result.get("agent_model") or "").removeprefix("openai/")
     tokens = result.get("tokens")
-    if model not in PRICES or not tokens:
+    price = PROVIDER_PRICES.get(f"{result.get('agent_provider')}/{model}") or PRICES.get(model)
+    if price is None or not tokens:
         return None
-    prompt, cached, completion = PRICES[model]
+    prompt, cached, completion = price
     uncached = tokens["prompt"] - tokens["cached_prompt"]
     return uncached * prompt + tokens["cached_prompt"] * cached + tokens["completion"] * completion
 
