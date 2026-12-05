@@ -5,19 +5,31 @@
 Each row is a conversational prompt-completion pair: `prompt` is every message the agent's model saw before the
 decision (system, task, earlier actions and observations, verbatim), `completion` is the assistant message it
 produced. Rows carry the episode's id, turn index, exit status and hidden-split uplift so a later step can filter
-them for SFT or attach rewards for offline GRPO. Nothing is re-rendered, so training sees the harness's own
-format (contract fidelity).
+them for SFT or attach rewards for offline GRPO. `error` marks a decision whose command failed (non-zero return code)
+or raised (for example a timeout), so SFT can mask that turn while keeping the rest of the episode. Nothing is
+re-rendered, so training sees the harness's own format (contract fidelity).
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 
 _KEEP = ("role", "content", "tool_calls", "tool_call_id", "name")
+_RETURNCODE = re.compile(r"<returncode>(-?\d+)</returncode>")
 
 
 def _clean(message: dict) -> dict:
     return {k: message[k] for k in _KEEP if message.get(k) is not None}
+
+
+def failed(observation: dict | None) -> bool:
+    """Whether the observation that followed a decision reports a failed or interrupted command."""
+    if observation is None or observation.get("role") not in ("user", "tool"):
+        return False
+    text = str(observation.get("content", ""))
+    match = _RETURNCODE.search(text)
+    return "<exception>" in text or (match is not None and int(match.group(1)) != 0)
 
 
 def rows(trajectory: dict, result: dict | None, episode_id: str) -> list[dict]:
@@ -33,6 +45,7 @@ def rows(trajectory: dict, result: dict | None, episode_id: str) -> list[dict]:
                 "turn": len(out),
                 "prompt": [_clean(m) for m in messages[:index]],
                 "completion": [_clean(message)],
+                "error": failed(messages[index + 1] if index + 1 < len(messages) else None),
                 "exit_status": trajectory.get("info", {}).get("exit_status", ""),
                 "uplift": None if result is None else result.get("uplift"),
             }

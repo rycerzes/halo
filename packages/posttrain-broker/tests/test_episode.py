@@ -185,11 +185,15 @@ def test_rows_split_the_trajectory_at_each_decision_and_keep_messages_verbatim()
             {"role": "assistant", "content": "THOUGHT a\n```mswea_bash_command\nls\n```", "extra": {"cost": 0}},
             {"role": "user", "content": "<returncode>0</returncode>"},
             {"role": "assistant", "content": "THOUGHT b\n```mswea_bash_command\necho done\n```"},
+            {"role": "user", "content": "<returncode>2</returncode>\n<output>syntax error</output>"},
+            {"role": "assistant", "content": "THOUGHT c\n```mswea_bash_command\nsleep 999\n```"},
+            {"role": "user", "content": "<exception>timed out</exception>\n<returncode>-1</returncode>"},
             {"role": "exit", "content": "", "extra": {"exit_status": "Submitted"}},
         ],
     }
     out = rows(trajectory, {"uplift": 0.1}, "ep1")
-    assert [r["turn"] for r in out] == [0, 1]
+    assert [r["turn"] for r in out] == [0, 1, 2]
+    assert [r["error"] for r in out] == [False, True, True]
     assert [m["role"] for m in out[1]["prompt"]] == ["system", "user", "assistant", "user"]
     assert out[1]["prompt"][2]["content"] == trajectory["messages"][2]["content"]
     assert all("extra" not in m for r in out for m in r["prompt"] + r["completion"])
