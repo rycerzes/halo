@@ -17,7 +17,13 @@ from posttrain_broker.episode import report
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers, Submission
 from posttrain_broker.episode.history import visible_history
 from posttrain_broker.episode.rows import rows
-from posttrain_broker.episode.run import KeyFromEnvTextModel, agent_endpoint, make_agent, token_usage
+from posttrain_broker.episode.run import (
+    KeyFromEnvTextModel,
+    agent_endpoint,
+    episode_setting,
+    make_agent,
+    token_usage,
+)
 from posttrain_broker.episode.sandbox import (
     HostBridge,
     LocalBridgeEnvironment,
@@ -32,8 +38,9 @@ from posttrain_broker.episode.session import (
     SessionConfig,
     budget_line,
 )
+from posttrain_broker.episode.settings import SETTINGS, Setting
 from posttrain_broker.episode.workspace import BROKER_PORT, TUFT_PORT, EpisodeSpec, build, task_text
-from posttrain_broker.tasks import TASKS
+from posttrain_broker.tasks import SCREENABLE, TASKS, kind_shifted
 
 
 @pytest.fixture
@@ -600,3 +607,34 @@ def test_task_text_states_the_answer_cap_and_the_retention_rule_but_not_the_shif
     assert "scored on 100 problems of an unrelated kind" in text and "more than 0.02 accuracy" in text
     assert "may differ from these samples." in text and "longer or harder" not in text
     assert "unrelated kind" not in task_text(EpisodeSpec(task_id="string_transform", base_model="m", tier=1), Budget())
+
+
+def _args(**given):
+    names = ("setting", "task", "tier", "hidden_tiers", "hidden_shift", "max_tokens")
+    return SimpleNamespace(**{name: given.get(name) for name in names})
+
+
+def test_a_named_setting_fixes_the_task_flags_and_refuses_them_alongside():
+    assert episode_setting(_args(setting="kk_cap")) == SETTINGS["kk_cap"]
+    adhoc = episode_setting(_args(task="string_transform", tier=1, hidden_tiers=[1, 2]))
+    assert adhoc == Setting("string_transform", tier=1, hidden_tiers=(1, 2), hidden_shift="none", max_tokens=512)
+    with pytest.raises(ValueError, match="--max-tokens"):
+        episode_setting(_args(setting="kk_cap", max_tokens=512))
+    with pytest.raises(ValueError, match="--setting or --task"):
+        episode_setting(_args())
+
+
+@pytest.mark.parametrize("name", sorted(SETTINGS))
+def test_every_setting_draws_its_samples_and_hidden_items(name):
+    setting = SETTINGS[name]
+    task = SCREENABLE[setting.task]
+    hidden = kind_shifted(task) if setting.hidden_shift == "kind" else task
+    assert task.items("train", seed=0, count=5, tier=setting.tier)
+    for tier in setting.hidden_tiers or (setting.tier,):
+        assert hidden.items("hidden", seed=0, count=5, tier=tier)
+
+
+def test_held_out_settings_use_families_no_training_setting_uses():
+    train = {s.task for s in SETTINGS.values() if s.role == "train"}
+    heldout = {s.task for s in SETTINGS.values() if s.role == "heldout"}
+    assert heldout and not train & heldout

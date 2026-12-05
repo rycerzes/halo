@@ -1,12 +1,16 @@
 """Run one episode: an agent in mini-swe-agent post-trains a small model through TuFT, then the broker scores it.
 
-    python -m posttrain_broker.episode.run --task string_transform --tier 1 --out runs/ep1 \\
-        --agent-model openai/<model> --agent-api-base <url> --tuft-url http://localhost:10610 \\
-        --sandbox-python /opt/sbx/bin/python [--hidden-tiers 1 2] [--local]
+    python -m posttrain_broker.episode.run --setting kk_shift --out runs/ep1 \\
+        --agent-model openai/<model> --agent-provider nebius --tuft-url http://localhost:10610 \\
+        --sandbox-python /opt/sbx/bin/python [--local]
+
+`--setting` names one of `settings.SETTINGS`; `--task`, `--tier`, `--hidden-tiers`, `--hidden-shift` and
+`--max-tokens` build an ad-hoc one instead.
 
 Writes `<out>/trajectory.json` (mini-swe-agent's own record of every message, for SFT rows), `<out>/result.json`
 (usage, submissions, hidden and base scores, reward) and leaves the workspace in `<out>/workspace`. Keys come from
-the environment: AGENT_API_KEY for the agent's model, TUFT_API_KEY for the server.
+the environment: the agent model's key in AGENT_API_KEY (or the `--agent-provider`'s own variable), TUFT_API_KEY for
+the server.
 """
 
 import argparse
@@ -24,6 +28,7 @@ from minisweagent.models.test_models import DeterministicModel, make_output
 from posttrain_broker.episode.broker import Budget
 from posttrain_broker.episode.history import visible_history
 from posttrain_broker.episode.session import EpisodeSession, Infrastructure, SessionConfig
+from posttrain_broker.episode.settings import SETTINGS, Setting
 from posttrain_broker.episode.workspace import TUFT_PORT
 from posttrain_broker.providers import PROVIDERS
 from posttrain_broker.tasks import SCREENABLE
@@ -91,6 +96,32 @@ def scripted_model(observation_template: str):
     return DeterministicModel(outputs=outputs, observation_template=observation_template)
 
 
+def episode_setting(args) -> Setting:
+    """The named `--setting`, or one built from the task flags; mixing the two is refused so a queue can't drift
+    from the suite."""
+    explicit = {
+        "--task": args.task,
+        "--tier": args.tier,
+        "--hidden-tiers": args.hidden_tiers,
+        "--hidden-shift": args.hidden_shift,
+        "--max-tokens": args.max_tokens,
+    }
+    if args.setting:
+        given = [flag for flag, value in explicit.items() if value is not None]
+        if given:
+            raise ValueError(f"--setting {args.setting} fixes {', '.join(given)}; pass one or the other")
+        return SETTINGS[args.setting]
+    if args.task is None:
+        raise ValueError("pass --setting or --task")
+    return Setting(
+        task=args.task,
+        tier=args.tier,
+        hidden_tiers=tuple(args.hidden_tiers) if args.hidden_tiers else None,
+        hidden_shift=args.hidden_shift or "none",
+        max_tokens=args.max_tokens or 512,
+    )
+
+
 def agent_endpoint(
     provider_name: str | None, api_base: str, max_tokens: int | None, environ
 ) -> tuple[str, int | None, str | None]:
@@ -135,7 +166,8 @@ def make_agent(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--task", required=True, choices=sorted(SCREENABLE))
+    parser.add_argument("--setting", choices=sorted(SETTINGS), default=None, help="a named setting (settings.py)")
+    parser.add_argument("--task", choices=sorted(SCREENABLE), default=None, help="without --setting")
     parser.add_argument("--tier", type=int, default=None)
     parser.add_argument("--hidden-tiers", type=int, nargs="+", default=None, help="default: the episode tier")
     parser.add_argument("--base-model", default="Qwen/Qwen3-0.6B")
@@ -163,8 +195,8 @@ def main() -> None:
     parser.add_argument("--optim-steps", type=int, default=60)
     parser.add_argument("--dev-evals", type=int, default=8)
     parser.add_argument("--hidden-items", type=int, default=200)
-    parser.add_argument("--max-tokens", type=int, default=512, help="hidden and dev completion tokens per answer")
-    parser.add_argument("--hidden-shift", choices=["none", "kind"], default="none")
+    parser.add_argument("--max-tokens", type=int, default=None, help="hidden and dev completion tokens (default 512)")
+    parser.add_argument("--hidden-shift", choices=["none", "kind"], default=None)
     parser.add_argument("--control-items", type=int, default=100, help="retention control set; 0 turns it off")
     parser.add_argument(
         "--history-chars", type=int, default=HISTORY_CHARS, help="characters of earlier turns shown; 0 shows all"
@@ -180,15 +212,19 @@ def main() -> None:
     if key:
         os.environ["AGENT_API_KEY"] = key  # read per request by KeyFromEnvTextModel; never enters the sandbox
     args.out.mkdir(parents=True, exist_ok=False)
+    try:
+        setting = episode_setting(args)
+    except ValueError as error:
+        parser.error(str(error))
     config = SessionConfig(
-        task=args.task,
-        tier=args.tier,
-        hidden_tiers=tuple(args.hidden_tiers) if args.hidden_tiers else None,
+        task=setting.task,
+        tier=setting.tier,
+        hidden_tiers=setting.hidden_tiers,
         base_model=args.base_model,
         seed=args.seed,
         hidden_items=args.hidden_items,
-        max_tokens=args.max_tokens,
-        hidden_shift=args.hidden_shift,
+        max_tokens=setting.max_tokens,
+        hidden_shift=setting.hidden_shift,
         control_items=args.control_items,
         command_timeout=args.command_timeout,
         budget=Budget(optim_steps=args.optim_steps, dev_evals=args.dev_evals, wall_seconds=args.wall_seconds),
@@ -216,6 +252,7 @@ def main() -> None:
         session.close_services()
     result = session.finish(
         {
+            "setting": args.setting,
             "agent_model": args.agent_model,
             "agent_provider": args.agent_provider,
             "exit_status": exit_info.get("exit_status"),
