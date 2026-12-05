@@ -169,3 +169,9 @@ class LocalBridgeEnvironment(LocalEnvironment):
         env.pop("HOME")
         env["PATH"] = env["PATH"] + ":" + os.environ.get("PATH", "")
         super().__init__(config_class=LocalEnvironmentConfig, cwd=str(workspace), env=env, timeout=timeout)
+
+    def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
+        """Run the command in bash, as the bwrap sandbox does; mini-swe-agent's local environment uses /bin/sh,
+        which is dash on Debian and fails on bash syntax the agent writes."""
+        command = "exec bash -c " + shlex.quote(action.get("command", ""))
+        return super().execute({**action, "command": command}, cwd, timeout=timeout)

@@ -9,12 +9,13 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from minisweagent.exceptions import Submitted
 from posttrain_broker.episode import bridge as bridge_module
 from posttrain_broker.episode import report
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
 from posttrain_broker.episode.rows import rows
 from posttrain_broker.episode.run import KeyFromEnvTextModel, make_agent, token_usage
-from posttrain_broker.episode.sandbox import HostBridge, bridge_prelude, bwrap_args
+from posttrain_broker.episode.sandbox import HostBridge, LocalBridgeEnvironment, bridge_prelude, bwrap_args
 from posttrain_broker.episode.session import Scorer
 from posttrain_broker.episode.workspace import BROKER_PORT, TUFT_PORT, EpisodeSpec, build, task_text
 from posttrain_broker.tasks import TASKS
@@ -293,3 +294,12 @@ def test_report_groups_by_setting_and_arm_and_prices_cached_tokens(tmp_path):
     assert abs(base["cost"] - 2 * (0.03 + 0.054 + 0.01)) < 1e-9
     assert summary[("st_shift", "teacher")]["cost"] is None
     assert report.parse_id("odd_name") == ("", "odd_name", "", "")
+
+
+def test_local_mode_runs_commands_in_bash_like_the_sandbox(tmp_path):
+    env = LocalBridgeEnvironment(workspace=tmp_path, python=Path(sys.executable), base_model="m", timeout=30)
+    # macOS's /bin/sh is bash in POSIX mode and Debian's is dash; only real bash passes both checks.
+    out = env.execute({"command": "[ -n \"$BASH_VERSION\" ] && ! shopt -oq posix && [[ 1 == 1 ]] && echo bash"})
+    assert out["returncode"] == 0 and out["output"] == "bash\n"
+    with pytest.raises(Submitted):
+        env.execute({"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"})
