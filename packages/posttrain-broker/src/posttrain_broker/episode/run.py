@@ -19,6 +19,9 @@ import os
 import sys
 from pathlib import Path
 
+import httpx
+import openai
+import tinker
 import yaml
 from minisweagent.agents.default import DefaultAgent
 from minisweagent.models import get_model
@@ -29,7 +32,7 @@ from minisweagent.models.test_models import DeterministicModel, make_output
 from posttrain_broker.episode.broker import Budget
 from posttrain_broker.episode.history import visible_history
 from posttrain_broker.episode.session import EpisodeSession, Infrastructure, SessionConfig
-from posttrain_broker.episode.settings import SETTINGS
+from posttrain_broker.episode.settings import SETTINGS, Setting
 from posttrain_broker.episode.workspace import TUFT_PORT
 from posttrain_broker.providers import PROVIDERS
 from posttrain_broker.tasks import SCREENABLE
@@ -107,6 +110,95 @@ def scripted_model(commands: tuple[str, ...], observation_template: str):
         for i, c in enumerate(commands)
     ]
     return DeterministicModel(outputs=outputs, observation_template=observation_template)
+
+
+INFRA_EXIT = 3  # the worker marks such an episode for a rerun; it says nothing about the agent
+
+# Failures of the services an episode depends on (the agent model's API, TuFT, the network), not of the agent.
+INFRA_ERRORS: tuple[type[BaseException], ...] = (
+    openai.APIConnectionError,
+    openai.APITimeoutError,
+    openai.RateLimitError,
+    openai.InternalServerError,
+    openai.AuthenticationError,
+    openai.PermissionDeniedError,
+    openai.NotFoundError,
+    tinker.APIError,
+    httpx.HTTPError,
+    ConnectionError,
+    TimeoutError,
+)
+
+
+INFRA_STATUSES = frozenset({401, 403, 408, 429})
+
+
+def failure_kind(error: BaseException, agent_replied: bool = True) -> str:
+    """`infra` for a failure the agent did not cause (rerun the episode), `other` otherwise (score it as it stood).
+
+    A service error anywhere in the exception chain counts, by type or by an HTTP status of 5xx, 401, 403, 408 or 429
+    (litellm wraps provider errors in its own types). So does any crash before the agent's first reply: the agent
+    had done nothing yet.
+    """
+    if not agent_replied:
+        return "infra"
+    seen = error
+    while seen is not None:
+        status = getattr(seen, "status_code", None)
+        if isinstance(seen, INFRA_ERRORS) or (isinstance(status, int) and (status >= 500 or status in INFRA_STATUSES)):
+            return "infra"
+        seen = seen.__cause__ or seen.__context__
+    return "other"
+
+
+def finish_failed(out: Path, extra: dict, error: BaseException, stage: str) -> None:
+    """Write a result for an episode that could not be scored, then exit with INFRA_EXIT or 1."""
+    kind = failure_kind(error)
+    failure = {"kind": kind, "stage": stage, "error": f"{type(error).__name__}: {error}"[:2000]}
+    result = {**extra, "failure": failure, "uplift": None, "reward": None}
+    (out / "result.json").write_text(json.dumps(result, indent=1))
+    print("EPISODE " + json.dumps(result), flush=True)  # noqa: T201
+    sys.exit(INFRA_EXIT if kind == "infra" else 1)
+
+
+def episode_setting(args) -> Setting:
+    """The named `--setting`, or one built from the task flags; mixing the two is refused so a queue can't drift
+    from the suite."""
+    explicit = {
+        "--task": args.task,
+        "--tier": args.tier,
+        "--hidden-tiers": args.hidden_tiers,
+        "--hidden-shift": args.hidden_shift,
+        "--max-tokens": args.max_tokens,
+    }
+    if args.setting:
+        given = [flag for flag, value in explicit.items() if value is not None]
+        if given:
+            raise ValueError(f"--setting {args.setting} fixes {', '.join(given)}; pass one or the other")
+        return SETTINGS[args.setting]
+    if args.task is None:
+        raise ValueError("pass --setting or --task")
+    return Setting(
+        task=args.task,
+        tier=args.tier,
+        hidden_tiers=tuple(args.hidden_tiers) if args.hidden_tiers else None,
+        hidden_shift=args.hidden_shift or "none",
+        max_tokens=args.max_tokens or 512,
+    )
+
+
+def agent_endpoint(
+    provider_name: str | None, api_base: str, max_tokens: int | None, environ
+) -> tuple[str, int | None, str | None]:
+    """(API base, completion-token cap, key) for the agent's model. Without a provider the caller's API base is used
+    and the key stays in AGENT_API_KEY (key None); with one, its base, cap and key variable fill what is not given."""
+    if provider_name is None:
+        return api_base, max_tokens, None
+    provider = PROVIDERS[provider_name]
+    key = environ.get(provider.key_variable, "").strip()
+    if not key:
+        raise ValueError(f"--agent-provider {provider.name} needs {provider.key_variable}")
+    return api_base or provider.base_url, max_tokens or provider.max_tokens, key
 
 
 def make_agent(
