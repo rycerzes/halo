@@ -723,3 +723,25 @@ def test_an_unscorable_episode_still_writes_a_result_that_says_why(tmp_path):
     assert stopped.value.code == INFRA_EXIT
     assert result["failure"]["kind"] == "infra" and result["failure"]["stage"] == "scoring"
     assert result["uplift"] is None and result["setting"] == "kk_shift"
+
+
+def test_the_no_agent_baseline_runs_the_starter_twice_and_submits_its_sampler(tmp_path):
+    ran = []
+
+    class _Env:
+        def execute(self, action, cwd="", *, timeout=None):
+            ran.append(action["command"])
+            if "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" in action["command"]:
+                raise Submitted({"role": "exit", "content": "", "extra": {"exit_status": "Submitted"}})
+            return {"output": "", "returncode": 0, "exception_info": ""}
+
+        def get_template_vars(self, **kwargs):
+            return kwargs
+
+        def serialize(self):
+            return {}
+
+    agent = make_agent("scripted-starter", "", _Env(), tmp_path / "t.json", {"step_limit": 10})
+    assert agent.run(task="TASK")["exit_status"] == "Submitted"
+    assert [c.split()[0] for c in ran] == ["python3", "python3", "submit", "echo"]
+    assert "--resume" in ran[1] and "run1.log" in ran[1] and "run2.log" in ran[2]
