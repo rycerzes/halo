@@ -11,6 +11,7 @@ import pytest
 from posttrain_broker.episode import bridge as bridge_module
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
 from posttrain_broker.episode.rows import rows
+from posttrain_broker.episode.run import KeyFromEnvTextModel, make_agent
 from posttrain_broker.episode.sandbox import HostBridge, bridge_prelude, bwrap_args
 from posttrain_broker.episode.workspace import BROKER_PORT, TUFT_PORT, EpisodeSpec, build, task_text
 from posttrain_broker.tasks import TASKS
@@ -184,3 +185,22 @@ def test_rows_split_the_trajectory_at_each_decision_and_keep_messages_verbatim()
     assert all("extra" not in m for r in out for m in r["prompt"] + r["completion"])
     assert out[0]["completion"] == [{"role": "assistant", "content": trajectory["messages"][2]["content"]}]
     assert (out[0]["exit_status"], out[0]["uplift"]) == ("Submitted", 0.1)
+
+
+def test_the_agent_models_key_never_reaches_the_saved_trajectory(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_API_KEY", "sk-test-secret-value-123456")
+
+    class _Env:
+        def execute(self, action, cwd="", *, timeout=None):
+            return {"output": "", "returncode": 0, "exception_info": ""}
+
+        def get_template_vars(self, **kwargs):
+            return kwargs
+
+        def serialize(self):
+            return {}
+
+    agent = make_agent("openai/some-model", "http://localhost:1/v1", _Env(), tmp_path / "t.json", {"step_limit": 1})
+    assert isinstance(agent.model, KeyFromEnvTextModel)
+    agent.save(tmp_path / "t.json")
+    assert "sk-test-secret-value-123456" not in (tmp_path / "t.json").read_text()

@@ -17,6 +17,7 @@ from pathlib import Path
 import yaml
 from minisweagent.agents.default import DefaultAgent
 from minisweagent.models import get_model
+from minisweagent.models.litellm_textbased_model import LitellmTextbasedModel
 from minisweagent.models.test_models import DeterministicModel, make_output
 
 from posttrain_broker.episode.broker import Budget
@@ -38,6 +39,16 @@ SMOKE_COMMANDS = (
 )
 
 
+class KeyFromEnvTextModel(LitellmTextbasedModel):
+    """mini-swe-agent's text-mode model with the API key read from AGENT_API_KEY on each request.
+
+    A key in `model_kwargs` would be written into trajectory.json with the rest of the model's config.
+    """
+
+    def _query(self, messages, **kwargs):
+        return super()._query(messages, api_key=os.environ.get("AGENT_API_KEY", ""), **kwargs)
+
+
 def scripted_model():
     """A fixed sequence of actions that exercises the workspace, the proxy and the broker (smoke test)."""
     outputs = [
@@ -56,9 +67,9 @@ def make_agent(model_name: str, api_base: str, environment, trajectory: Path, li
         "model_kwargs": {
             **config["model"].get("model_kwargs", {}),
             "api_base": api_base,
-            "api_key": os.environ.get("AGENT_API_KEY", ""),
         },
         "cost_tracking": "ignore_errors",
+        "model_class": f"{__name__}.KeyFromEnvTextModel",
     }
     model = get_model(model_name, model_config)
     return DefaultAgent(model, environment, **{**config["agent"], **limits, "output_path": trajectory})
