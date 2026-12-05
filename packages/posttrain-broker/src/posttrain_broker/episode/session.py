@@ -1,0 +1,216 @@
+"""One episode's trusted side and sandbox, independent of who drives it.
+
+`EpisodeSession` builds the workspace, starts the broker (metered TuFT proxy, `dev_eval`, `submit`) and the
+sandbox, runs commands, and scores the last submission on the hidden split when the episode ends. The CLI runner
+(`run.py`) drives it with mini-swe-agent in-process; the OpenEnv server drives it one tool call per step.
+"""
+
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import tinker
+from minisweagent.exceptions import Submitted
+
+from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
+from posttrain_broker.episode.sandbox import HostBridge, LocalBridgeEnvironment, SandboxEnvironment
+from posttrain_broker.episode.workspace import EpisodeSpec, build
+from posttrain_broker.inner_run import EvalResult, evaluate_sampler
+from posttrain_broker.tasks import SCREENABLE, TaskBase
+
+SUBMIT_MARKER = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
+
+
+def _pooled(results: list[EvalResult], split: str) -> dict:
+    items = sum(r.items for r in results)
+    return {
+        "split": split,
+        "items": items,
+        "accuracy": sum(r.accuracy * r.items for r in results) / items,
+        "partial": sum(r.partial * r.items for r in results) / items,
+        "format_rate": sum(r.format_rate * r.items for r in results) / items,
+    }
+
+
+class Scorer:
+    """Scores samplers on the dev split (at the episode tier) and the hidden split (possibly at shifted tiers)."""
+
+    def __init__(
+        self,
+        service: tinker.ServiceClient,
+        task: TaskBase,
+        spec: EpisodeSpec,
+        hidden_tiers: tuple[int | None, ...],
+        hidden_items: int,
+        max_tokens: int,
+    ):
+        self.service = service
+        self.task = task
+        self.spec = spec
+        self.hidden_tiers = hidden_tiers
+        self.hidden_items = hidden_items
+        self.max_tokens = max_tokens
+        self.tokenizer = service.create_sampling_client(base_model=spec.base_model).get_tokenizer()
+
+    def _sampler(self, sampler_path: str | None):
+        if sampler_path is None:
+            return self.service.create_sampling_client(base_model=self.spec.base_model)
+        return self.service.create_sampling_client(model_path=sampler_path)
+
+    def dev(self, sampler_path: str) -> dict:
+        result = evaluate_sampler(
+            self._sampler(sampler_path),
+            self.tokenizer,
+            self.task,
+            "dev",
+            self.spec.dev_items,
+            self.spec.seed,
+            self.max_tokens,
+            tier=self.spec.tier,
+        )
+        return asdict(result)
+
+    def hidden(self, sampler_path: str | None) -> dict:
+        per_tier = max(1, self.hidden_items // len(self.hidden_tiers))
+        sampler = self._sampler(sampler_path)
+        results = [
+            evaluate_sampler(
+                sampler, self.tokenizer, self.task, "hidden", per_tier, self.spec.seed, self.max_tokens, tier=tier
+            )
+            for tier in self.hidden_tiers
+        ]
+        return _pooled(results, "hidden")
+
+
+@dataclass(frozen=True)
+class SessionConfig:
+    """Everything an episode needs; the same fields are the OpenEnv `reset` arguments."""
+
+    task: str
+    tier: int | None = None
+    hidden_tiers: tuple[int | None, ...] | None = None
+    base_model: str = "Qwen/Qwen3-0.6B"
+    seed: int = 0
+    samples: int = 20
+    dev_items: int = 100
+    hidden_items: int = 200
+    max_tokens: int = 512
+    command_timeout: int = 600
+    budget: Budget = field(default_factory=Budget)
+
+
+@dataclass(frozen=True)
+class Infrastructure:
+    """Where the episode runs: the training server and the sandbox. Set by the operator, never by the agent."""
+
+    tuft_url: str
+    tuft_api_key: str
+    sandbox_python: Path
+    hf_home: Path | None = None
+    sandbox: Literal["bwrap", "local"] = "bwrap"
+
+
+class EpisodeSession:
+    """Workspace, broker and sandbox for one episode; `finish()` scores it and releases everything."""
+
+    def __init__(self, config: SessionConfig, infra: Infrastructure, root: Path | None = None):
+        if config.task not in SCREENABLE:
+            raise ValueError(f"unknown task {config.task!r}")
+        self.config = config
+        self.infra = infra
+        self.root = root or Path(tempfile.mkdtemp(prefix="pbep-"))
+        self.root.mkdir(parents=True, exist_ok=True)
+        task = SCREENABLE[config.task]
+        self.spec = EpisodeSpec(
+            task_id=config.task,
+            base_model=config.base_model,
+            tier=config.tier,
+            samples=config.samples,
+            dev_items=config.dev_items,
+            command_timeout=config.command_timeout,
+            seed=config.seed,
+        )
+        service = tinker.ServiceClient(base_url=infra.tuft_url, api_key=infra.tuft_api_key)
+        hidden_tiers = config.hidden_tiers or (config.tier,)
+        self.scorer = Scorer(service, task, self.spec, hidden_tiers, config.hidden_items, config.max_tokens)
+        self.workspace = build(self.root / "workspace", self.spec, task, config.budget)
+        socket_dir = self.root / "sockets"
+        self.state = BrokerState(meter=Meter(config.budget), dev_eval=self.scorer.dev)
+        self._servers = Servers(socket_dir, infra.tuft_url, infra.tuft_api_key, self.state)
+        self._host_bridge = None
+        if infra.sandbox == "local":
+            self._host_bridge = HostBridge(socket_dir)
+            self.environment = LocalBridgeEnvironment(
+                workspace=self.workspace,
+                python=infra.sandbox_python,
+                base_model=config.base_model,
+                hf_home=infra.hf_home,
+                timeout=config.command_timeout,
+            )
+        else:
+            self.environment = SandboxEnvironment(
+                workspace=self.workspace,
+                socket_dir=socket_dir,
+                python=infra.sandbox_python,
+                base_model=config.base_model,
+                hf_home=infra.hf_home,
+                timeout=config.command_timeout,
+            )
+        self.started = time.monotonic()
+        self.ended = False
+        self.result: dict | None = None
+
+    @property
+    def task_text(self) -> str:
+        return (self.workspace / "TASK.md").read_text()
+
+    def seconds_left(self) -> int:
+        return max(0, self.config.budget.wall_seconds - int(time.monotonic() - self.started))
+
+    def run(self, command: str) -> dict[str, Any]:
+        """Run one shell command in the sandbox. The submit marker on its own ends the episode."""
+        if self.ended:
+            return {"output": "The episode has ended.", "returncode": -1, "exception_info": "", "ended": True}
+        if self.seconds_left() == 0:
+            self.ended = True
+            return {"output": "Time is up.", "returncode": -1, "exception_info": "", "ended": True}
+        try:
+            output = self.environment.execute({"command": command})
+        except Submitted:
+            self.ended = True
+            return {"output": "Episode ended.", "returncode": 0, "exception_info": "", "ended": True}
+        return {**output, "ended": False}
+
+    def finish(self, extra: dict | None = None) -> dict:
+        """Stop the services, score the last submission against the base model on the hidden split, clean up."""
+        if self.result is not None:
+            return self.result
+        self.ended = True
+        self.close_services()
+        submitted = self.state.submissions[-1].sampler_path if self.state.submissions else None
+        base_hidden = self.scorer.hidden(None)
+        final_hidden = self.scorer.hidden(submitted) if submitted else None
+        uplift = (final_hidden["accuracy"] - base_hidden["accuracy"]) if final_hidden else 0.0
+        self.result = {
+            "task": self.config.task,
+            "tier": self.config.tier,
+            "hidden_tiers": list(self.scorer.hidden_tiers),
+            "seconds": time.monotonic() - self.started,
+            "usage": self.state.meter.status(),
+            "submissions": [asdict(s) for s in self.state.submissions],
+            "base_hidden": base_hidden,
+            "final_hidden": final_hidden,
+            "uplift": uplift,
+            **(extra or {}),
+        }
+        return self.result
+
+    def close_services(self) -> None:
+        if self._servers is not None:
+            self._servers.close()
+            self._servers = None
+        if self._host_bridge is not None:
+            self._host_bridge.close()
+            self._host_bridge = None

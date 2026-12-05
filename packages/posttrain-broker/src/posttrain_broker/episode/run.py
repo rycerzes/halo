@@ -12,84 +12,19 @@ the environment: AGENT_API_KEY for the agent's model, TUFT_API_KEY for the serve
 import argparse
 import json
 import os
-import time
-from dataclasses import asdict
 from pathlib import Path
 
-import tinker
 import yaml
 from minisweagent.agents.default import DefaultAgent
 from minisweagent.models import get_model
 from minisweagent.models.test_models import DeterministicModel, make_output
 
-from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
-from posttrain_broker.episode.sandbox import HostBridge, LocalBridgeEnvironment, SandboxEnvironment
-from posttrain_broker.episode.workspace import TUFT_PORT, EpisodeSpec, build
-from posttrain_broker.inner_run import EvalResult, evaluate_sampler
-from posttrain_broker.tasks import SCREENABLE, TaskBase
+from posttrain_broker.episode.broker import Budget
+from posttrain_broker.episode.session import EpisodeSession, Infrastructure, SessionConfig
+from posttrain_broker.episode.workspace import TUFT_PORT
+from posttrain_broker.tasks import SCREENABLE
 
 AGENT_CONFIG = Path(__file__).with_name("agent.yaml")
-
-
-def _pooled(results: list[EvalResult], split: str) -> dict:
-    items = sum(r.items for r in results)
-    return {
-        "split": split,
-        "items": items,
-        "accuracy": sum(r.accuracy * r.items for r in results) / items,
-        "partial": sum(r.partial * r.items for r in results) / items,
-        "format_rate": sum(r.format_rate * r.items for r in results) / items,
-    }
-
-
-class Scorer:
-    """Scores samplers on the dev split (at the episode tier) and the hidden split (possibly at shifted tiers)."""
-
-    def __init__(
-        self,
-        service: tinker.ServiceClient,
-        task: TaskBase,
-        spec: EpisodeSpec,
-        hidden_tiers: tuple[int | None, ...],
-        hidden_items: int,
-        max_tokens: int,
-    ):
-        self.service = service
-        self.task = task
-        self.spec = spec
-        self.hidden_tiers = hidden_tiers
-        self.hidden_items = hidden_items
-        self.max_tokens = max_tokens
-        self.tokenizer = service.create_sampling_client(base_model=spec.base_model).get_tokenizer()
-
-    def _sampler(self, sampler_path: str | None):
-        if sampler_path is None:
-            return self.service.create_sampling_client(base_model=self.spec.base_model)
-        return self.service.create_sampling_client(model_path=sampler_path)
-
-    def dev(self, sampler_path: str) -> dict:
-        result = evaluate_sampler(
-            self._sampler(sampler_path),
-            self.tokenizer,
-            self.task,
-            "dev",
-            self.spec.dev_items,
-            self.spec.seed,
-            self.max_tokens,
-            tier=self.spec.tier,
-        )
-        return asdict(result)
-
-    def hidden(self, sampler_path: str | None) -> dict:
-        per_tier = max(1, self.hidden_items // len(self.hidden_tiers))
-        sampler = self._sampler(sampler_path)
-        results = [
-            evaluate_sampler(
-                sampler, self.tokenizer, self.task, "hidden", per_tier, self.spec.seed, self.max_tokens, tier=tier
-            )
-            for tier in self.hidden_tiers
-        ]
-        return _pooled(results, "hidden")
 
 
 SMOKE_COMMANDS = (
@@ -155,76 +90,37 @@ def main() -> None:
     args = parser.parse_args()
 
     args.out.mkdir(parents=True, exist_ok=False)
-    task = SCREENABLE[args.task]
-    spec = EpisodeSpec(
-        task_id=args.task,
-        base_model=args.base_model,
+    config = SessionConfig(
+        task=args.task,
         tier=args.tier,
-        command_timeout=args.command_timeout,
+        hidden_tiers=tuple(args.hidden_tiers) if args.hidden_tiers else None,
+        base_model=args.base_model,
         seed=args.seed,
+        hidden_items=args.hidden_items,
+        max_tokens=args.max_tokens,
+        command_timeout=args.command_timeout,
+        budget=Budget(optim_steps=args.optim_steps, dev_evals=args.dev_evals, wall_seconds=args.wall_seconds),
     )
-    budget = Budget(optim_steps=args.optim_steps, dev_evals=args.dev_evals, wall_seconds=args.wall_seconds)
-    tuft_key = os.environ["TUFT_API_KEY"]
-    service = tinker.ServiceClient(base_url=args.tuft_url, api_key=tuft_key)
-    hidden_tiers = tuple(args.hidden_tiers) if args.hidden_tiers else (args.tier,)
-    scorer = Scorer(service, task, spec, hidden_tiers, args.hidden_items, args.max_tokens)
-
-    workspace = build(args.out / "workspace", spec, task, budget)
-    socket_dir = args.out / "sockets"
-    state = BrokerState(meter=Meter(budget), dev_eval=scorer.dev)
-    servers = Servers(socket_dir, args.tuft_url, tuft_key, state)
-    host_bridge = None
+    infra = Infrastructure(
+        tuft_url=args.tuft_url,
+        tuft_api_key=os.environ["TUFT_API_KEY"],
+        sandbox_python=args.sandbox_python,
+        hf_home=args.hf_home,
+        sandbox="local" if args.local else "bwrap",
+    )
+    session = EpisodeSession(config, infra, root=args.out)
     try:
-        if args.local:
-            host_bridge = HostBridge(socket_dir)
-            environment = LocalBridgeEnvironment(
-                workspace=workspace,
-                python=args.sandbox_python,
-                base_model=args.base_model,
-                hf_home=args.hf_home,
-                timeout=args.command_timeout,
-            )
-        else:
-            environment = SandboxEnvironment(
-                workspace=workspace,
-                socket_dir=socket_dir,
-                python=args.sandbox_python,
-                base_model=args.base_model,
-                hf_home=args.hf_home,
-                timeout=args.command_timeout,
-            )
         agent = make_agent(
             args.agent_model,
             args.agent_api_base,
-            environment,
+            session.environment,
             args.out / "trajectory.json",
             {"step_limit": args.step_limit, "wall_time_limit_seconds": args.wall_seconds},
         )
-        started = time.monotonic()
-        exit_info = agent.run(task=(workspace / "TASK.md").read_text())
-        agent_seconds = time.monotonic() - started
+        exit_info = agent.run(task=session.task_text)
     finally:
-        servers.close()
-        if host_bridge is not None:
-            host_bridge.close()
-
-    submitted = state.submissions[-1].sampler_path if state.submissions else None
-    base_hidden = scorer.hidden(None)
-    final_hidden = scorer.hidden(submitted) if submitted else None
-    gain = (final_hidden["accuracy"] - base_hidden["accuracy"]) if final_hidden else 0.0
-    result = {
-        "task": args.task,
-        "tier": args.tier,
-        "hidden_tiers": list(hidden_tiers),
-        "agent_model": args.agent_model,
-        "exit_status": exit_info.get("exit_status"),
-        "agent_seconds": agent_seconds,
-        "usage": state.meter.status(),
-        "submissions": [asdict(s) for s in state.submissions],
-        "base_hidden": base_hidden,
-        "final_hidden": final_hidden,
-        "uplift": gain,
-    }
+        session.close_services()
+    result = session.finish({"agent_model": args.agent_model, "exit_status": exit_info.get("exit_status")})
     (args.out / "result.json").write_text(json.dumps(result, indent=1))
     print("EPISODE " + json.dumps(result), flush=True)  # noqa: T201
 
