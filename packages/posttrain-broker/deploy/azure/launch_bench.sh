@@ -24,6 +24,7 @@ export CONFIG_B64=$( { sed "s#Qwen/Qwen3-0.6B#$MODEL#g" "$here/tuft_bench_config
 export PKG_B64=$(tar -C "$pkg_root" --exclude='__pycache__' --exclude='.pytest_cache' -czf - pyproject.toml src | base64 | tr -d '\n')
 export ENTRY_B64=$(base64 < "$here/bench_entry.sh" | tr -d '\n')
 export ENV_ID=$(az containerapp env show -g "$RG" -n "$ENV_NAME" --query id -o tsv)
+export LOCATION=$(az containerapp env show -g "$RG" -n "$ENV_NAME" --query location -o tsv)
 
 spec=$(mktemp)
 chmod 600 "$spec"
@@ -32,7 +33,7 @@ python3 - "$spec" <<'EOF'
 import json, os, sys
 env = os.environ
 spec = {
-    "location": "eastus",
+    "location": env["LOCATION"],
     "properties": {
         "environmentId": env["ENV_ID"],
         "workloadProfileName": "gpu-a100",
