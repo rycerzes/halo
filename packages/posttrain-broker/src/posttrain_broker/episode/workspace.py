@@ -59,7 +59,9 @@ same way as the hidden test, never the same items.
 ## Budget
 
 Optimizer steps {optim_steps}, sampled sequences {sampled_sequences}, training runs {training_runs}, dev
-evaluations {dev_evals}. Requests over the budget fail.
+evaluations {dev_evals}. Requests over the budget fail. The output of every command ends with a `[left]` line:
+the time and budget that remain. When the time or your actions run out, the episode ends, and without a
+submission it scores nothing.
 
 ## Working rules
 

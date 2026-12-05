@@ -27,6 +27,9 @@ agent:
     3. Create files with heredocs (`cat <<'EOF' > file.py`), edit them with `sed -i`, read them with `sed -n`.
     4. When you are done, run `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` on its own. You cannot continue after
        that.
+    {%- if step_limit > 0 %}
+    5. You have {{ step_limit }} actions in total; every observation shows how many are left in `<actions_left>`.
+    {%- endif %}
   max_consecutive_format_errors: 3
   cost_limit: 0
 model:
@@ -50,6 +53,9 @@ model:
     <output_tail>
     {{ output.output[-5000:] }}
     </output_tail>
+    {%- endif -%}
+    {%- if step_limit > 0 %}
+    <actions_left>{{ step_limit - n_model_calls }} of {{ step_limit }}</actions_left>
     {%- endif -%}
   format_error_template: |
     {% if finish_reason is defined and finish_reason in ["length", "tool_calls"] -%}

@@ -7,6 +7,7 @@ sandbox, runs commands, and scores the last submission on the hidden split when 
 
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -78,6 +79,35 @@ class Scorer:
         return self._pooled_eval(sampler_path, "hidden", self.hidden_items)
 
 
+class BudgetedEnvironment:
+    """The episode's environment with the time and budget left appended to every command's output.
+
+    Agents that never call `budget` ran out of time or steps without submitting; a line in each observation keeps
+    the limits in view. Everything else is delegated to the wrapped environment.
+    """
+
+    def __init__(self, inner, status: Callable[[], str]):
+        self.inner = inner
+        self.status = status
+
+    def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
+        output = self.inner.execute(action, cwd, timeout=timeout)
+        return {**output, "output": f"{output.get('output', '')}\n{self.status()}"}
+
+    def __getattr__(self, name: str):
+        return getattr(self.inner, name)
+
+
+def budget_line(seconds_left: int, budget: Budget, remaining: dict) -> str:
+    minutes, seconds = divmod(max(0, seconds_left), 60)
+    return (
+        f"[left] time {minutes} min {seconds:02d} s; optimizer steps {remaining['optim_steps']} of "
+        f"{budget.optim_steps}; sampled sequences {remaining['sampled_sequences']} of {budget.sampled_sequences}; "
+        f"training runs {remaining['training_runs']} of {budget.training_runs}; dev_eval calls "
+        f"{remaining['dev_evals']} of {budget.dev_evals}"
+    )
+
+
 @dataclass(frozen=True)
 class SessionConfig:
     """Everything an episode needs; the same fields are the OpenEnv `reset` arguments."""
@@ -136,7 +166,7 @@ class EpisodeSession:
         self._host_bridge = None
         if infra.sandbox == "local":
             self._host_bridge = HostBridge(socket_dir)
-            self.environment = LocalBridgeEnvironment(
+            environment = LocalBridgeEnvironment(
                 workspace=self.workspace,
                 python=infra.sandbox_python,
                 base_model=config.base_model,
@@ -144,7 +174,7 @@ class EpisodeSession:
                 timeout=config.command_timeout,
             )
         else:
-            self.environment = SandboxEnvironment(
+            environment = SandboxEnvironment(
                 workspace=self.workspace,
                 socket_dir=socket_dir,
                 python=infra.sandbox_python,
@@ -152,6 +182,10 @@ class EpisodeSession:
                 hf_home=infra.hf_home,
                 timeout=config.command_timeout,
             )
+        self.environment = BudgetedEnvironment(
+            environment,
+            lambda: budget_line(self.seconds_left(), config.budget, self.state.meter.status()["remaining"]),
+        )
         self.started = time.monotonic()
         self.ended = False
         self.result: dict | None = None

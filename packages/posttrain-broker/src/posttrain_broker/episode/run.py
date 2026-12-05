@@ -64,19 +64,21 @@ def token_usage(agent) -> dict:
     return totals
 
 
-def scripted_model():
-    """A fixed sequence of actions that exercises the workspace, the proxy and the broker (smoke test)."""
+def scripted_model(observation_template: str):
+    """A fixed sequence of actions that exercises the workspace, the proxy and the broker (smoke test), shown the
+    same observations as a real agent."""
     outputs = [
         make_output(f"THOUGHT: step {i}.\n\n```mswea_bash_command\n{c}\n```", [{"command": c}], 0.0)
         for i, c in enumerate(SMOKE_COMMANDS)
     ]
-    return DeterministicModel(outputs=outputs)
+    return DeterministicModel(outputs=outputs, observation_template=observation_template)
 
 
 def make_agent(model_name: str, api_base: str, environment, trajectory: Path, limits: dict):
     config = yaml.safe_load(AGENT_CONFIG.read_text())
     if model_name == "scripted":
-        return DefaultAgent(scripted_model(), environment, **{**config["agent"], **limits, "output_path": trajectory})
+        model = scripted_model(config["model"]["observation_template"])
+        return DefaultAgent(model, environment, **{**config["agent"], **limits, "output_path": trajectory})
     model_config = {
         **config["model"],
         "model_kwargs": {

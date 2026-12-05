@@ -22,7 +22,7 @@ from posttrain_broker.episode.sandbox import (
     bwrap_args,
     python_prefixes,
 )
-from posttrain_broker.episode.session import Scorer
+from posttrain_broker.episode.session import BudgetedEnvironment, Scorer, budget_line
 from posttrain_broker.episode.workspace import BROKER_PORT, TUFT_PORT, EpisodeSpec, build, task_text
 from posttrain_broker.tasks import TASKS
 
@@ -421,3 +421,32 @@ def test_local_mode_hides_the_hosts_environment_from_the_agent(tmp_path, monkeyp
     out = env.execute({"command": "env; echo PB_BASE_MODEL=$PB_BASE_MODEL"})
     assert "s3cr3t-value" not in out["output"]
     assert "PB_BASE_MODEL=m" in out["output"] and "TINKER_API_KEY=tml-sandbox" in out["output"]
+
+
+def test_every_observation_shows_the_time_budget_and_actions_left(tmp_path):
+    class _Env:
+        def execute(self, action, cwd="", *, timeout=None):
+            if "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" in action["command"]:
+                raise Submitted({"role": "exit", "content": "", "extra": {"exit_status": "Submitted"}})
+            return {"output": "hello", "returncode": 0, "exception_info": ""}
+
+        def get_template_vars(self, **kwargs):
+            return kwargs
+
+        def serialize(self):
+            return {}
+
+    budget = Budget(optim_steps=60, sampled_sequences=200, training_runs=4, dev_evals=8)
+    remaining = {"optim_steps": 57, "sampled_sequences": 150, "training_runs": 3, "dev_evals": 8}
+    env = BudgetedEnvironment(_Env(), lambda: budget_line(754, budget, remaining))
+    agent = make_agent("scripted", "", env, tmp_path / "t.json", {"step_limit": 10})
+    exit_info = agent.run(task="TASK")
+    observations = [m["content"] for m in agent.messages if m["role"] == "user"][1:]
+    assert exit_info["exit_status"] == "Submitted"
+    assert "You have 10 actions in total" in agent.messages[1]["content"]
+    assert (
+        "hello\n[left] time 12 min 34 s; optimizer steps 57 of 60; sampled sequences 150 of 200; " in observations[0]
+    )
+    assert "training runs 3 of 4; dev_eval calls 8 of 8" in observations[0]
+    assert "<actions_left>9 of 10</actions_left>" in observations[0]
+    assert "<actions_left>8 of 10</actions_left>" in observations[1]
