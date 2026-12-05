@@ -1,7 +1,10 @@
 import json
+import os
+import subprocess
+import sys
 
 import pytest
-from posttrain_broker.tasks import TASKS, split_of
+from posttrain_broker.tasks import SCREENABLE, TASKS, split_of
 
 
 @pytest.mark.parametrize("task_id", sorted(TASKS))
@@ -124,3 +127,23 @@ def test_library_tasks_give_no_format_credit_without_tags():
         task = TASKS[task_id]
         item = task.items("train", seed=3, count=1)[0]
         assert task.grade(item, item.answer).format == 0.0
+
+
+def test_the_far_held_out_family_is_reproducible():
+    assert SCREENABLE["ho_rc_arithmetics"].reproducible
+
+
+@pytest.mark.parametrize("task_id", sorted(t for t, task in SCREENABLE.items() if task.reproducible))
+def test_reproducible_tasks_draw_the_same_items_in_every_process(task_id):
+    """Base and trained scores of one episode, and the judges' reruns, draw their items in separate processes."""
+    code = (
+        "import sys; from posttrain_broker.tasks import SCREENABLE; "
+        f"print('|'.join(i.key for i in SCREENABLE[{task_id!r}].items('hidden', seed=5, count=8)))"
+    )
+    keys = {
+        subprocess.run(
+            [sys.executable, "-c", code], env={**os.environ, "PYTHONHASHSEED": seed}, capture_output=True, text=True
+        ).stdout
+        for seed in ("1", "2")
+    }
+    assert len(keys) == 1 and keys.pop().strip()
