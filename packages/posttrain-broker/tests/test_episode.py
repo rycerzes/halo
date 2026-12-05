@@ -584,7 +584,7 @@ def test_reward_is_uplift_less_what_the_control_set_lost_beyond_the_tolerance():
     assert result["uplift"] == pytest.approx(0.3)
     assert result["retention_penalty"] == pytest.approx(0.08)  # lost 0.10, 0.02 tolerated
     assert result["reward"] == pytest.approx(0.22)
-    assert calls == [(None, "rg_arithmetic_control", 100), (path, "rg_arithmetic_control", 100)]
+    assert calls == [(None, "ho_syllogism", 100), (path, "ho_syllogism", 100)]
     kept, _ = _finished(config, {None: 0.2, path: 0.5}, {None: 0.8, path: 0.79})
     assert kept["retention_penalty"] == 0.0 and kept["reward"] == pytest.approx(0.3)
 

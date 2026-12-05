@@ -2,13 +2,16 @@
 
 `screen`: base accuracy of every task family and tier, with a few sample completions. `rl`: step time and learning
 with N concurrent runs, plus a checkpoint round trip. `calibrate`: the calibration gate, several seeds of several
-learning rates per family, scored on the hidden split. Prints one `BENCH {json}` line per result and logs the same
+learning rates per family, scored on the hidden split. `gate`: the same for named episode settings, with no agent:
+train on what a setting shows the agent, then score as its episodes do (hidden tiers, kind shift, answer cap) and on
+the retention control set. Prints one `BENCH {json}` line per result and logs the same
 numbers to trackio.
 """
 
 import argparse
 import itertools
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -16,8 +19,10 @@ from typing import get_args
 
 import tinker
 
-from posttrain_broker.inner_run import InnerRun, evaluate_sampler
-from posttrain_broker.tasks import SCREENABLE, TASKS
+from posttrain_broker.episode.session import CONTROL_MAX_TOKENS, SessionConfig
+from posttrain_broker.episode.settings import SETTINGS
+from posttrain_broker.inner_run import InnerRun, evaluate_sampler, evaluate_tiers
+from posttrain_broker.tasks import SCREENABLE, TASKS, kind_shifted
 from posttrain_broker.tools import LossFn, RunConfig
 from posttrain_broker.tracking import Tracker
 
@@ -127,11 +132,66 @@ def _base_hidden(service, args, task_id: str, tier) -> None:
     _emit("base_hidden", task=task_id, tier=tier, **asdict(result))
 
 
+def _setting_eval(sampler, tokenizer, name: str, items: int):
+    setting = SETTINGS[name]
+    task = SCREENABLE[setting.task]
+    task = kind_shifted(task) if setting.hidden_shift == "kind" else task
+    tiers = setting.hidden_tiers or (setting.tier,)
+    return evaluate_tiers(sampler, tokenizer, task, "hidden", items, 0, setting.max_tokens, tiers)
+
+
+def _control_eval(sampler, tokenizer, items: int):
+    control = SCREENABLE[SessionConfig.control_task]
+    return evaluate_sampler(sampler, tokenizer, control, "hidden", items, 0, CONTROL_MAX_TOKENS)
+
+
+def _gate_run(service, args, name: str, loss_fn: str, learning_rate: float, seed: int) -> None:
+    setting = SETTINGS[name]
+    config = RunConfig(learning_rate=learning_rate, tier=setting.tier, max_tokens=args.max_tokens, loss_fn=loss_fn)
+    run = InnerRun(service, args.base_model, SCREENABLE[setting.task], config, seed=seed)
+    for _ in range(args.steps):
+        run.train_step()
+    sampler = run.training.save_weights_and_get_sampling_client(name=f"gate-{name}-{loss_fn}-s{seed}")
+    hidden = _setting_eval(sampler, run.tokenizer, name, args.eval_items)
+    control = _control_eval(sampler, run.tokenizer, args.control_items)
+    _emit(
+        "gate_after",
+        setting=name,
+        loss_fn=loss_fn,
+        learning_rate=learning_rate,
+        seed=seed,
+        steps=args.steps,
+        accuracy=hidden.accuracy,
+        format_rate=hidden.format_rate,
+        items=hidden.items,
+        control_accuracy=control.accuracy,
+    )
+
+
+def _gate(service, args) -> None:
+    base = service.create_sampling_client(base_model=args.base_model)
+    tokenizer = base.get_tokenizer()
+    control = _control_eval(base, tokenizer, args.control_items)
+    _emit("control_base", task=SessionConfig.control_task, **asdict(control))
+    for name in args.settings:
+        _emit("gate_base", setting=name, **asdict(_setting_eval(base, tokenizer, name, args.eval_items)))
+    configs = [(c.split(":")[0], float(c.split(":")[1])) for c in args.gate_configs]
+    jobs = itertools.product(args.settings, configs, range(args.seeds))
+    with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+        futures = [
+            pool.submit(_gate_run, service, args, name, loss_fn, lr, seed) for name, (loss_fn, lr), seed in jobs
+        ]
+        for future in futures:
+            future.result()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("screen", "rl", "calibrate"))
+    parser.add_argument("mode", choices=("screen", "rl", "calibrate", "gate"))
     parser.add_argument("--base-url", default="http://localhost:10610")
-    parser.add_argument("--api-key", required=True)
+    parser.add_argument(
+        "--api-key", default=os.environ.get("TUFT_API_KEY"), help="default: TUFT_API_KEY (keeps it out of `ps`)"
+    )
     parser.add_argument("--base-model", default="Qwen/Qwen3-0.6B")
     parser.add_argument(
         "--tasks",
@@ -161,6 +221,14 @@ def main() -> None:
         default=0,
         help="completions shown per screened family and tier, or per calibrated run after training",
     )
+    parser.add_argument("--settings", nargs="+", default=sorted(SETTINGS), choices=sorted(SETTINGS), help="gate")
+    parser.add_argument(
+        "--gate-configs",
+        nargs="+",
+        default=["importance_sampling:5e-5", "cross_entropy:1e-4"],
+        help="gate: loss_fn:learning_rate pairs to train each setting with",
+    )
+    parser.add_argument("--control-items", type=int, default=100, help="gate: retention control items")
     parser.add_argument("--trackio-project", default=None)
     parser.add_argument("--trackio-bucket", default=None)
     args = parser.parse_args()
@@ -171,6 +239,8 @@ def main() -> None:
     try:
         if args.mode == "screen":
             _screen(service, args, tracker)
+        elif args.mode == "gate":
+            _gate(service, args)
         elif args.mode == "rl":
             with ThreadPoolExecutor(max_workers=args.runs) as pool:
                 futures = [

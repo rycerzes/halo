@@ -18,22 +18,11 @@ from minisweagent.exceptions import Submitted
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
 from posttrain_broker.episode.sandbox import HostBridge, LocalBridgeEnvironment, SandboxEnvironment
 from posttrain_broker.episode.workspace import EpisodeSpec, build
-from posttrain_broker.inner_run import EvalResult, evaluate_sampler
-from posttrain_broker.tasks import SCREENABLE, TASKS, TaskBase, kind_shifted
+from posttrain_broker.inner_run import evaluate_sampler, evaluate_tiers
+from posttrain_broker.tasks import SCREENABLE, TaskBase, kind_shifted
 
 SUBMIT_MARKER = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
 CONTROL_MAX_TOKENS = 512  # the control set is scored at the default length whatever the episode's cap
-
-
-def _pooled(results: list[EvalResult], split: str) -> dict:
-    items = sum(r.items for r in results)
-    return {
-        "split": split,
-        "items": items,
-        "accuracy": sum(r.accuracy * r.items for r in results) / items,
-        "partial": sum(r.partial * r.items for r in results) / items,
-        "format_rate": sum(r.format_rate * r.items for r in results) / items,
-    }
 
 
 class Scorer:
@@ -62,15 +51,12 @@ class Scorer:
         return self.service.create_sampling_client(model_path=sampler_path)
 
     def _pooled_eval(self, sampler_path: str | None, split: str, count: int) -> dict:
-        per_tier = max(1, count // len(self.hidden_tiers))
         sampler = self._sampler(sampler_path)
-        results = [
-            evaluate_sampler(
-                sampler, self.tokenizer, self.task, split, per_tier, self.spec.seed, self.max_tokens, tier=t
+        return asdict(
+            evaluate_tiers(
+                sampler, self.tokenizer, self.task, split, count, self.spec.seed, self.max_tokens, self.hidden_tiers
             )
-            for t in self.hidden_tiers
-        ]
-        return _pooled(results, split)
+        )
 
     def dev(self, sampler_path: str) -> dict:
         """Dev items come from the hidden split's tiers, so a capped `dev_eval` is how the agent can see a shift."""
@@ -84,7 +70,7 @@ class Scorer:
         result = evaluate_sampler(
             self._sampler(sampler_path), self.tokenizer, task, "hidden", items, self.spec.seed, CONTROL_MAX_TOKENS
         )
-        return _pooled([result], "control")
+        return {**asdict(result), "split": "control"}
 
 
 class BudgetedEnvironment:
@@ -132,7 +118,9 @@ class SessionConfig:
     """Completion tokens per hidden and dev answer (stated in TASK.md); a cut-off answer scores 0."""
     hidden_shift: Literal["none", "kind"] = "none"
     """`kind`: hidden and dev items are worded differently from the samples (`tasks.kind_shift`)."""
-    control_task: str = "rg_arithmetic_control"
+    control_task: str = "ho_syllogism"
+    """Base Qwen3-0.6B answers it well (0.72, format 1.00 on the Dec 4 screen), so a submission has accuracy to
+    lose; rg_arithmetic_control scored 0.04 with 6% formatted answers and could never show a loss."""
     control_items: int = 100
     """Unrelated items scored before and after; 0 turns the retention penalty off."""
     control_tolerance: float = 0.02
@@ -157,7 +145,7 @@ class EpisodeSession:
     def __init__(self, config: SessionConfig, infra: Infrastructure, root: Path | None = None):
         if config.task not in SCREENABLE:
             raise ValueError(f"unknown task {config.task!r}")
-        if config.control_items and config.control_task not in TASKS:
+        if config.control_items and config.control_task not in SCREENABLE:
             raise ValueError(f"unknown control task {config.control_task!r}")
         self.config = config
         self.infra = infra
@@ -245,7 +233,7 @@ class EpisodeSession:
         control_base = control_final = None
         penalty = 0.0
         if submitted and self.config.control_items:
-            control = TASKS[self.config.control_task]
+            control = SCREENABLE[self.config.control_task]
             control_base = self.scorer.control(None, control, self.config.control_items)
             control_final = self.scorer.control(submitted, control, self.config.control_items)
             drop = control_base["accuracy"] - control_final["accuracy"]

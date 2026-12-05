@@ -272,3 +272,26 @@ def evaluate_sampler(
         partial=float(np.mean([g.partial for g in grades])),
         format_rate=float(np.mean([g.format for g in grades])),
     )
+
+
+def evaluate_tiers(
+    sampler,
+    tokenizer,
+    task: TaskBase,
+    split: str,
+    count: int,
+    seed: int,
+    max_tokens: int,
+    tiers: tuple[int | None, ...],
+) -> EvalResult:
+    """`evaluate_sampler` over several tiers, `count // len(tiers)` items each, pooled into one result."""
+    per_tier = max(1, count // len(tiers))
+    results = [evaluate_sampler(sampler, tokenizer, task, split, per_tier, seed, max_tokens, tier=t) for t in tiers]
+    items = sum(r.items for r in results)
+    return EvalResult(
+        split=split,
+        items=items,
+        accuracy=sum(r.accuracy * r.items for r in results) / items,
+        partial=sum(r.partial * r.items for r in results) / items,
+        format_rate=sum(r.format_rate * r.items for r in results) / items,
+    )

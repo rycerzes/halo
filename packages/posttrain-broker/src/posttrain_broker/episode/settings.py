@@ -3,7 +3,8 @@
 Chosen from the Dec 5 screens and the task review (notes `model-switch-2026-12-05/04-task-set-review.md`). Dropped
 there: the tight-budget variants (timeouts for every agent), countdown with a size-shifted hidden test (the teacher
 fell below the base agent), rg_strings (format-only gain), course_schedule (a 50% guessing floor) and syllogism (too
-easy). `heldout` settings are never used for teacher episodes, training rows or checkpoint choice.
+easy; it is the retention control set instead). `heldout` settings are never used for teacher episodes, training
+rows or checkpoint choice.
 """
 
 from dataclasses import dataclass
