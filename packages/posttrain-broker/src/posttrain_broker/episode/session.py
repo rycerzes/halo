@@ -19,9 +19,10 @@ from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
 from posttrain_broker.episode.sandbox import HostBridge, LocalBridgeEnvironment, SandboxEnvironment
 from posttrain_broker.episode.workspace import EpisodeSpec, build
 from posttrain_broker.inner_run import EvalResult, evaluate_sampler
-from posttrain_broker.tasks import SCREENABLE, TaskBase
+from posttrain_broker.tasks import SCREENABLE, TASKS, TaskBase, kind_shifted
 
 SUBMIT_MARKER = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
+CONTROL_MAX_TOKENS = 512  # the control set is scored at the default length whatever the episode's cap
 
 
 def _pooled(results: list[EvalResult], split: str) -> dict:
@@ -78,6 +79,13 @@ class Scorer:
     def hidden(self, sampler_path: str | None) -> dict:
         return self._pooled_eval(sampler_path, "hidden", self.hidden_items)
 
+    def control(self, sampler_path: str | None, task: TaskBase, items: int) -> dict:
+        """Accuracy on a fixed set of unrelated items, to see what the submission forgot."""
+        result = evaluate_sampler(
+            self._sampler(sampler_path), self.tokenizer, task, "hidden", items, self.spec.seed, CONTROL_MAX_TOKENS
+        )
+        return _pooled([result], "control")
+
 
 class BudgetedEnvironment:
     """The episode's environment with the time and budget left appended to every command's output.
@@ -121,6 +129,13 @@ class SessionConfig:
     dev_items: int = 100
     hidden_items: int = 200
     max_tokens: int = 512
+    """Completion tokens per hidden and dev answer (stated in TASK.md); a cut-off answer scores 0."""
+    hidden_shift: Literal["none", "kind"] = "none"
+    """`kind`: hidden and dev items are worded differently from the samples (`tasks.kind_shift`)."""
+    control_task: str = "rg_arithmetic_control"
+    control_items: int = 100
+    """Unrelated items scored before and after; 0 turns the retention penalty off."""
+    control_tolerance: float = 0.02
     command_timeout: int = 600
     budget: Budget = field(default_factory=Budget)
 
@@ -142,6 +157,8 @@ class EpisodeSession:
     def __init__(self, config: SessionConfig, infra: Infrastructure, root: Path | None = None):
         if config.task not in SCREENABLE:
             raise ValueError(f"unknown task {config.task!r}")
+        if config.control_items and config.control_task not in TASKS:
+            raise ValueError(f"unknown control task {config.control_task!r}")
         self.config = config
         self.infra = infra
         self.root = root or Path(tempfile.mkdtemp(prefix="pbep-"))
@@ -155,10 +172,14 @@ class EpisodeSession:
             dev_items=config.dev_items,
             command_timeout=config.command_timeout,
             seed=config.seed,
+            max_tokens=config.max_tokens,
+            control_items=config.control_items,
+            control_tolerance=config.control_tolerance,
         )
         service = tinker.ServiceClient(base_url=infra.tuft_url, api_key=infra.tuft_api_key)
         hidden_tiers = config.hidden_tiers or (config.tier,)
-        self.scorer = Scorer(service, task, self.spec, hidden_tiers, config.hidden_items, config.max_tokens)
+        hidden_task = kind_shifted(task) if config.hidden_shift == "kind" else task
+        self.scorer = Scorer(service, hidden_task, self.spec, hidden_tiers, config.hidden_items, config.max_tokens)
         self.workspace = build(self.root / "workspace", self.spec, task, config.budget)
         socket_dir = self.root / "sockets"
         self.state = BrokerState(meter=Meter(config.budget), dev_eval=self.scorer.dev, base_model=config.base_model)
@@ -221,6 +242,14 @@ class EpisodeSession:
         base_hidden = self.scorer.hidden(None)
         final_hidden = self.scorer.hidden(submitted) if submitted else None
         uplift = (final_hidden["accuracy"] - base_hidden["accuracy"]) if final_hidden else 0.0
+        control_base = control_final = None
+        penalty = 0.0
+        if submitted and self.config.control_items:
+            control = TASKS[self.config.control_task]
+            control_base = self.scorer.control(None, control, self.config.control_items)
+            control_final = self.scorer.control(submitted, control, self.config.control_items)
+            drop = control_base["accuracy"] - control_final["accuracy"]
+            penalty = max(0.0, drop - self.config.control_tolerance)
         self.result = {
             "task": self.config.task,
             "tier": self.config.tier,
@@ -231,6 +260,12 @@ class EpisodeSession:
             "base_hidden": base_hidden,
             "final_hidden": final_hidden,
             "uplift": uplift,
+            "hidden_shift": self.config.hidden_shift,
+            "max_tokens": self.config.max_tokens,
+            "control_base": control_base,
+            "control_final": control_final,
+            "retention_penalty": penalty,
+            "reward": uplift - penalty,
             **(extra or {}),
         }
         return self.result

@@ -4,6 +4,7 @@ import py_compile
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +14,7 @@ from minisweagent.exceptions import Submitted
 from minisweagent.models.litellm_textbased_model import LitellmTextbasedModel
 from posttrain_broker.episode import bridge as bridge_module
 from posttrain_broker.episode import report
-from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
+from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers, Submission
 from posttrain_broker.episode.history import visible_history
 from posttrain_broker.episode.rows import rows
 from posttrain_broker.episode.run import KeyFromEnvTextModel, agent_endpoint, make_agent, token_usage
@@ -24,7 +25,13 @@ from posttrain_broker.episode.sandbox import (
     bwrap_args,
     python_prefixes,
 )
-from posttrain_broker.episode.session import BudgetedEnvironment, Scorer, budget_line
+from posttrain_broker.episode.session import (
+    BudgetedEnvironment,
+    EpisodeSession,
+    Scorer,
+    SessionConfig,
+    budget_line,
+)
 from posttrain_broker.episode.workspace import BROKER_PORT, TUFT_PORT, EpisodeSpec, build, task_text
 from posttrain_broker.tasks import TASKS
 
@@ -255,7 +262,7 @@ def test_workspace_has_only_training_items_and_working_scripts(tmp_path):
 def test_task_text_names_the_family_and_warns_about_the_hidden_test():
     spec = EpisodeSpec(task_id="rg_countdown", base_model="m", tier=1)
     text = task_text(spec, Budget())
-    assert "Countdown" in text and "may differ" in text and "drawn the\nsame way as the hidden test" in text
+    assert "Countdown" in text and "may differ" in text and "drawn the same way as the hidden test" in text
 
 
 def test_bwrap_args_unshare_everything_and_bind_the_sockets(tmp_path):
@@ -537,3 +544,59 @@ def test_cost_uses_the_providers_price_when_one_is_listed():
     assert report.episode_cost(glimmer) == pytest.approx(1.85)
     assert report.episode_cost(lightning) == pytest.approx(0.30)
     assert report.episode_cost(unknown) is None
+
+
+def _finished(config: SessionConfig, hidden: dict, control: dict, submitted: bool = True) -> tuple[dict, list]:
+    """Run `EpisodeSession.finish` with the scorer replaced: `hidden`/`control` map a sampler path to accuracy."""
+    calls = []
+
+    class _Scorer:
+        hidden_tiers = (1,)
+
+        def hidden(self, path):
+            return {"accuracy": hidden[path]}
+
+        def control(self, path, task, items):
+            calls.append((path, task.task_id, items))
+            return {"accuracy": control[path]}
+
+    session = EpisodeSession.__new__(EpisodeSession)
+    session.config, session.result, session.ended, session.started = config, None, False, time.monotonic()
+    session._servers = session._host_bridge = None
+    session.scorer = _Scorer()
+    session.state = BrokerState(meter=Meter(Budget()), dev_eval=lambda p: {}, base_model="m")
+    if submitted:
+        session.state.submissions.append(Submission("tinker://own/sampler_weights/1", "", 1.0))
+    return session.finish(), calls
+
+
+def test_reward_is_uplift_less_what_the_control_set_lost_beyond_the_tolerance():
+    config = SessionConfig(task="string_transform", control_items=100)
+    path = "tinker://own/sampler_weights/1"
+    result, calls = _finished(config, {None: 0.2, path: 0.5}, {None: 0.8, path: 0.7})
+    assert result["uplift"] == pytest.approx(0.3)
+    assert result["retention_penalty"] == pytest.approx(0.08)  # lost 0.10, 0.02 tolerated
+    assert result["reward"] == pytest.approx(0.22)
+    assert calls == [(None, "rg_arithmetic_control", 100), (path, "rg_arithmetic_control", 100)]
+    kept, _ = _finished(config, {None: 0.2, path: 0.5}, {None: 0.8, path: 0.79})
+    assert kept["retention_penalty"] == 0.0 and kept["reward"] == pytest.approx(0.3)
+
+
+def test_no_submission_scores_zero_without_scoring_the_control_set():
+    result, calls = _finished(SessionConfig(task="string_transform"), {None: 0.2}, {}, submitted=False)
+    assert (result["uplift"], result["reward"], calls) == (0.0, 0.0, [])
+    off, calls = _finished(
+        SessionConfig(task="string_transform", control_items=0),
+        {None: 0.2, "tinker://own/sampler_weights/1": 0.3},
+        {},
+    )
+    assert off["reward"] == pytest.approx(0.1) and calls == []
+
+
+def test_task_text_states_the_answer_cap_and_the_retention_rule_but_not_the_shift():
+    spec = EpisodeSpec(task_id="string_transform", base_model="m", tier=1, max_tokens=128, control_items=100)
+    text = task_text(spec, Budget())
+    assert "at most 128 new tokens per answer" in text
+    assert "scored on 100 problems of an unrelated kind" in text and "more than 0.02 accuracy" in text
+    assert "may differ from these samples." in text and "longer or harder" not in text
+    assert "unrelated kind" not in task_text(EpisodeSpec(task_id="string_transform", base_model="m", tier=1), Budget())

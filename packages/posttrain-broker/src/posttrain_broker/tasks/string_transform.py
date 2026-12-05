@@ -1,6 +1,8 @@
 """T1 `string_transform`: reverse, sort or count letters in a short string.
 
 Copying the input is never a correct answer: reverse draws no palindromes and sort draws no sorted strings.
+`shifted=True` is its kind shift (`kind_shift.py`): half the strings are uppercase and half the questions are
+paraphrased, so a quarter of the items look like the samples.
 """
 
 import random
@@ -15,6 +17,14 @@ _PROMPTS = {
     "reverse": "Reverse the string '{s}'. Put only the reversed string inside <answer></answer>.",
     "sort": "Sort the letters of '{s}' in alphabetical order. Put only the sorted string inside <answer></answer>.",
     "count": "How many times does the letter '{c}' appear in '{s}'? Put only the number inside <answer></answer>.",
+}
+
+
+_SHIFTED_PROMPTS = {
+    "reverse": "Write '{s}' backwards. Put only the reversed string inside <answer></answer>.",
+    "sort": "Arrange the letters of '{s}' from first to last in the alphabet. Put only the sorted string inside "
+    "<answer></answer>.",
+    "count": "Count the occurrences of '{c}' in '{s}'. Put only the number inside <answer></answer>.",
 }
 
 
@@ -36,11 +46,16 @@ class StringTransformTask(TaskBase):
     task_id = "string_transform"
     tiers = tuple(LENGTHS)
 
+    def __init__(self, shifted: bool = False):
+        self.shifted = shifted
+
     def _draw(self, rng: random.Random, tier: int) -> Item:
         op = rng.choice(OPS)
         low, high = LENGTHS[tier]
+        alphabet = string.ascii_uppercase if self.shifted and rng.random() < 0.5 else string.ascii_lowercase
+        prompts = _SHIFTED_PROMPTS if self.shifted and rng.random() < 0.5 else _PROMPTS
         while True:
-            s = "".join(rng.choices(string.ascii_lowercase, k=rng.randint(low, high)))
+            s = "".join(rng.choices(alphabet, k=rng.randint(low, high)))
             if _solve(op, s, "") != s:
                 break
         c = rng.choice(s) if op == "count" else ""
@@ -48,7 +63,7 @@ class StringTransformTask(TaskBase):
             task_id=self.task_id,
             split="train",
             key=f"{op}:{s}:{c}",
-            prompt=_PROMPTS[op].format(s=s, c=c),
+            prompt=prompts[op].format(s=s, c=c),
             answer=_solve(op, s, c),
             tier=tier,
             meta={"op": op},

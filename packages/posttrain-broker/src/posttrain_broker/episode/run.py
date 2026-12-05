@@ -163,7 +163,9 @@ def main() -> None:
     parser.add_argument("--optim-steps", type=int, default=60)
     parser.add_argument("--dev-evals", type=int, default=8)
     parser.add_argument("--hidden-items", type=int, default=200)
-    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--max-tokens", type=int, default=512, help="hidden and dev completion tokens per answer")
+    parser.add_argument("--hidden-shift", choices=["none", "kind"], default="none")
+    parser.add_argument("--control-items", type=int, default=100, help="retention control set; 0 turns it off")
     parser.add_argument(
         "--history-chars", type=int, default=HISTORY_CHARS, help="characters of earlier turns shown; 0 shows all"
     )
@@ -186,6 +188,8 @@ def main() -> None:
         seed=args.seed,
         hidden_items=args.hidden_items,
         max_tokens=args.max_tokens,
+        hidden_shift=args.hidden_shift,
+        control_items=args.control_items,
         command_timeout=args.command_timeout,
         budget=Budget(optim_steps=args.optim_steps, dev_evals=args.dev_evals, wall_seconds=args.wall_seconds),
     )

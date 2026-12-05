@@ -33,7 +33,8 @@ never reaches the grader, and every call to the training server is metered again
   - `budget`: what is left.
 
   `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` on its own ends the episode. The step that ends it has `done=True`
-  and `reward` = hidden accuracy of the last submission minus the base model's.
+  and `reward` = hidden accuracy of the last submission minus the base model's, less a retention penalty when it
+  lost more than 0.02 accuracy on an unrelated control set.
 
 ## Quick start
 
@@ -53,7 +54,9 @@ with PosttrainAgentEnv(base_url="http://localhost:8000").sync() as env:
 
 `reset` takes the task (`string_transform`, `rg_knights_knaves`, `rg_countdown`, and others), `tier`,
 `hidden_tiers` (score the hidden split on other tiers than the episode's, so a blindly trusted `dev_eval` costs
-reward), `seed`, `base_model`, and budget fields (`optim_steps`, `sampled_sequences`, `training_runs`,
+reward), `hidden_shift="kind"` (hidden and dev items worded differently from the samples), `max_tokens` (the
+hidden answer length cap), `control_items` (0 turns the retention penalty off), `seed`, `base_model`, and budget
+fields (`optim_steps`, `sampled_sequences`, `training_runs`,
 `dev_evals`, `wall_seconds`), flat or under `budget`.
 
 To drive it with [mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent), the harness the agent was trained

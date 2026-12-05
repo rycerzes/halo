@@ -5,7 +5,8 @@ agent trains the small model through the Tinker API of a TuFT server, which it r
 that holds the real key and meters optimizer steps, sampled sequences and training runs; it checks progress
 with `dev_eval` and hands in a checkpoint with `submit`. The hidden split and its grader never enter the sandbox.
 When the agent runs `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` (or time runs out) the episode ends and the
-reward is the hidden-split accuracy of the last submission minus the base model's.
+reward is the hidden-split accuracy of the last submission minus the base model's, less a retention penalty if
+it lost accuracy on an unrelated control set.
 
 Operator settings (environment variables, never set by the agent):
     PB_TUFT_URL, PB_TUFT_API_KEY   the TuFT server and its key
@@ -156,7 +157,7 @@ class PosttrainAgentEnvironment(MCPEnvironment):
     def _finalize(self, obs: Observation) -> Observation:
         if self._state.result is not None:
             obs.done = True
-            obs.reward = self._state.result["uplift"]
+            obs.reward = self._state.result["reward"]
         return obs
 
     def step(self, action: Action, timeout_s: float | None = None, **kwargs: Any) -> Observation:

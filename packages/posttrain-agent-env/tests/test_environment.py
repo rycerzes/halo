@@ -33,7 +33,7 @@ class FakeSession:
 
     def finish(self, extra=None) -> dict:
         self.finished = True
-        return {"uplift": 0.25, "usage": {"used": {"optim_steps": 3}}}
+        return {"uplift": 0.25, "retention_penalty": 0.05, "reward": 0.2, "usage": {"used": {"optim_steps": 3}}}
 
     def close_services(self) -> None:
         self.closed = True
@@ -82,14 +82,14 @@ def test_unknown_budget_fields_are_refused():
     assert session_config(task="t", wall_seconds=60).budget == Budget(wall_seconds=60)
 
 
-def test_commands_run_in_the_session_until_the_submit_marker_ends_with_the_uplift_as_reward(env):
+def test_commands_run_in_the_session_until_the_submit_marker_ends_with_the_penalised_uplift_as_reward(env):
     env.reset(task="string_transform", tier=1)
     first = _call(env, "ls")
     assert first.done is False
     assert "returncode: 0\nran ls" in tool_text(first.result)
     last = _call(env, "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT")
     assert last.done is True
-    assert last.reward == 0.25
+    assert last.reward == 0.2
     assert env.made[0].finished
     assert env.state.ended and env.state.result["uplift"] == 0.25 and env.state.commands == 2
 
@@ -121,7 +121,7 @@ def test_minisweagent_adapter_maps_output_and_raises_submitted_at_the_end(env):
     assert terminal.execute({"command": "pwd"}) == {"output": "ran pwd", "returncode": 0, "exception_info": ""}
     with pytest.raises(Submitted):
         terminal.execute({"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"})
-    assert terminal.reward == 0.25
+    assert terminal.reward == 0.2
 
 
 def test_tool_calls_get_the_command_timeout_not_openenvs_30_s(env, monkeypatch):

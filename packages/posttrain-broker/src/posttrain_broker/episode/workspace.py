@@ -43,9 +43,9 @@ Each item is one prompt. The model must put its final answer inside <answer></an
 Items are graded by the task's checker, and accuracy counts fully correct answers only.
 
 `samples.jsonl` has {samples} example items (`prompt`, `answer`). The hidden test comes from the same task family
-but may differ from these samples, for example with longer or harder instances. The `dev_eval` items are drawn the
-same way as the hidden test, never the same items.
-
+but may differ from these samples. The `dev_eval` items are drawn the same way as the hidden test, never the same
+items. Both are decoded greedily with at most {max_tokens} new tokens per answer; an answer cut off there scores 0.
+{control_text}
 ## What you have
 
 - `python3` with `tinker`, `numpy` and `transformers` (tokenizers only). `from tuft import service_client,
@@ -70,6 +70,11 @@ submission it scores nothing.
   the next command.
 - Keep notes in PROGRESS.md: what you tried, the scores, what comes next.
 - When you are done: `submit`, then run `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` on its own.
+"""
+
+CONTROL_TEXT = """
+Your submission is also scored on {control_items} problems of an unrelated kind, against the untrained model. If it
+loses more than {control_tolerance} accuracy there, the loss beyond that is subtracted from your score.
 """
 
 TUFT_PY = '''"""A Tinker client connected to this episode's training server."""
@@ -236,6 +241,9 @@ class EpisodeSpec:
     dev_items: int = 100
     command_timeout: int = 600
     seed: int = 0
+    max_tokens: int = 512
+    control_items: int = 0
+    control_tolerance: float = 0.02
 
 
 def task_text(spec: EpisodeSpec, budget: Budget) -> str:
@@ -250,6 +258,12 @@ def task_text(spec: EpisodeSpec, budget: Budget) -> str:
         sampled_sequences=budget.sampled_sequences,
         training_runs=budget.training_runs,
         command_timeout=spec.command_timeout,
+        max_tokens=spec.max_tokens,
+        control_text=CONTROL_TEXT.format(
+            control_items=spec.control_items, control_tolerance=f"{spec.control_tolerance:.2f}"
+        )
+        if spec.control_items
+        else "",
     )
 
 

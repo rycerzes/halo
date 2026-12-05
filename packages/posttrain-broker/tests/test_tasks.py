@@ -1,10 +1,17 @@
 import json
 import os
+import random
 import subprocess
 import sys
 
 import pytest
-from posttrain_broker.tasks import SCREENABLE, TASKS, split_of
+from posttrain_broker.tasks import SCREENABLE, TASKS, kind_shifted, split_of
+from posttrain_broker.tasks.kind_shift import reword
+from posttrain_broker.tasks.string_transform import StringTransformTask
+
+
+def kind_shift_strings() -> StringTransformTask:
+    return StringTransformTask(shifted=True)
 
 
 @pytest.mark.parametrize("task_id", sorted(TASKS))
@@ -147,3 +154,42 @@ def test_reproducible_tasks_draw_the_same_items_in_every_process(task_id):
         for seed in ("1", "2")
     }
     assert len(keys) == 1 and keys.pop().strip()
+
+
+def test_reword_changes_the_frame_and_instruction_but_keeps_the_question_and_tags():
+    prompt = "What is 2 + 3?\n\nPut only the final answer inside <answer></answer>."
+    worded = {reword(prompt, random.Random(seed)) for seed in range(30)}
+    assert len(worded) > 3 and prompt not in worded
+    assert all("What is 2 + 3?" in w and "<answer>" in w and "the final answer" in w for w in worded)
+    assert not any("Put only" in w for w in worded)
+    with pytest.raises(ValueError, match="no answer instruction"):
+        reword("What is 2 + 3?", random.Random(0))
+
+
+@pytest.mark.parametrize(
+    "task_id", ["ho_calendar_arithmetic", "rg_knights_knaves", "rg_countdown", "ho_base_conversion"]
+)
+def test_kind_shifted_items_keep_their_split_and_are_graded_like_the_originals(task_id):
+    task = SCREENABLE[task_id]
+    shifted = kind_shifted(task)
+    items = shifted.items("hidden", seed=3, count=40)
+    reworded = [i for i in items if i.meta.get("kind") == "reworded"]
+    assert shifted.task_id == task.task_id and all(i.split == "hidden" for i in items)
+    assert all(split_of(task_id, i.split_key or i.key) == "hidden" for i in items)
+    assert 0.25 * len(items) <= len(reworded) <= 0.75 * len(items)
+    assert all("Put only" not in i.prompt for i in reworded)
+    for item in items:
+        if task_id == "rg_countdown":
+            continue  # any expression reaching the target is correct; the reference is one of them
+        assert shifted.grade(item, f"<answer>{item.answer}</answer>").correct == 1.0
+
+
+def test_shifted_strings_use_other_letters_and_wording_that_samples_never_show():
+    samples = TASKS["string_transform"].items("train", seed=0, count=200)
+    shifted = kind_shift_strings().items("hidden", seed=0, count=200)
+    assert not any(any(c.isupper() for c in i.answer) for i in samples)
+    upper = [i for i in shifted if i.meta["op"] != "count" and i.answer.isupper()]
+    reworded = [i for i in shifted if i.prompt.startswith(("Write '", "Arrange", "Count the"))]
+    assert 0.3 < len(upper) / sum(i.meta["op"] != "count" for i in shifted) < 0.7
+    assert 0.3 < len(reworded) / len(shifted) < 0.7
+    assert not any(i.prompt.startswith(("Write '", "Arrange", "Count the")) for i in samples)

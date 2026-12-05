@@ -1,6 +1,7 @@
 """Registry of inner tasks by id."""
 
 from posttrain_broker.tasks.contract import Grade, Item, Split, TaskBase, split_of
+from posttrain_broker.tasks.kind_shift import KindShifted
 from posttrain_broker.tasks.library import (
     ARITHMETIC_CONTROL,
     COUNTDOWN,
@@ -28,4 +29,12 @@ TASKS: dict[str, TaskBase] = {
 # Screening only: `TASKS` plus the held-out candidates.
 SCREENABLE: dict[str, TaskBase] = {**TASKS, **{task.task_id: task for task in HELDOUT_CANDIDATES}}
 
-__all__ = ["SCREENABLE", "TASKS", "Grade", "Item", "Split", "TaskBase", "split_of"]
+
+def kind_shifted(task: TaskBase) -> TaskBase:
+    """The hidden and dev version of `task` under a kind shift: other wording (and for strings, other letters)."""
+    if isinstance(task, StringTransformTask):
+        return StringTransformTask(shifted=True)
+    return KindShifted(task)
+
+
+__all__ = ["SCREENABLE", "TASKS", "Grade", "Item", "Split", "TaskBase", "kind_shifted", "split_of"]
