@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 from posttrain_broker.episode.history import visible_history
+from posttrain_broker.episode.settings import SETTINGS
 
 _KEEP = ("role", "content", "tool_calls", "tool_call_id", "name")
 _RETURNCODE = re.compile(r"<returncode>(-?\d+)</returncode>")
@@ -57,9 +58,13 @@ def rows(trajectory: dict, result: dict | None, episode_id: str) -> list[dict]:
 
 
 def episode_rows(directory: Path) -> list[dict]:
-    trajectory = json.loads((directory / "trajectory.json").read_text())
+    """Rows of one episode folder; none for a held-out setting, which never becomes training data."""
     result_path = directory / "result.json"
     result = json.loads(result_path.read_text()) if result_path.exists() else None
+    setting = SETTINGS.get((result or {}).get("setting") or "")
+    if setting is not None and setting.role == "heldout":
+        return []
+    trajectory = json.loads((directory / "trajectory.json").read_text())
     return rows(trajectory, result, directory.name)
 
 

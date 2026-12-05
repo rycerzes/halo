@@ -14,10 +14,10 @@ import pytest
 from minisweagent.exceptions import Submitted
 from minisweagent.models.litellm_textbased_model import LitellmTextbasedModel
 from posttrain_broker.episode import bridge as bridge_module
-from posttrain_broker.episode import report
+from posttrain_broker.episode import evaluate, queue, report
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers, Submission
 from posttrain_broker.episode.history import visible_history
-from posttrain_broker.episode.rows import rows
+from posttrain_broker.episode.rows import episode_rows, rows
 from posttrain_broker.episode.run import (
     INFRA_EXIT,
     KeyFromEnvTextModel,
@@ -745,3 +745,78 @@ def test_the_no_agent_baseline_runs_the_starter_twice_and_submits_its_sampler(tm
     assert agent.run(task="TASK")["exit_status"] == "Submitted"
     assert [c.split()[0] for c in ran] == ["python3", "python3", "submit", "echo"]
     assert "--resume" in ran[1] and "run1.log" in ran[1] and "run2.log" in ran[2]
+
+
+def test_eval_seeds_pair_the_two_runs_and_name_folders_the_report_reads():
+    first = evaluate.plan(7, ["kk_shift", "rc_far"], episodes=2, label="policy")
+    again = evaluate.plan(7, ["kk_shift", "rc_far"], episodes=2, label="trained")
+    other = evaluate.plan(8, ["kk_shift", "rc_far"], episodes=2, label="policy")
+    seeds = [args[3] for args in first.values()]
+    assert seeds == [args[3] for args in again.values()] and seeds != [args[3] for args in other.values()]
+    assert len(set(seeds)) == 4
+    for name, args in first.items():
+        phase, setting, arm, seed = report.parse_id(name)
+        assert (phase, arm, args[1], seed) == ("eval", "policy", setting, f"s{args[3]}")
+
+
+def test_eval_summary_splits_training_and_held_out_settings_and_ignores_set_aside_attempts(tmp_path):
+    _episode(tmp_path, "eval-kk_shift-policy-s1", **_scored(0.2, 0.5))
+    _episode(tmp_path, "eval-cd_t1-policy-s2", **_scored(0.2, None))
+    _episode(tmp_path, "eval-rc_far-policy-s3", **_scored(0.1, 0.2))
+    _episode(tmp_path, "eval-rc_far-policy-s3.infra", uplift=None, failure={"kind": "infra"})
+    planned = {"eval-kk_shift-policy-s1", "eval-cd_t1-policy-s2", "eval-rc_far-policy-s3"}
+    summary = evaluate.summarize(tmp_path, planned)
+    assert summary["episodes"] == 3 and summary["unscored"] == []
+    assert summary["train_uplift"] == pytest.approx(0.15) and summary["heldout_uplift"] == pytest.approx(0.1)
+    assert summary["submit_rate"] == pytest.approx(2 / 3)
+
+
+def test_queue_specs_pair_arms_on_the_same_seeds_and_refuse_bad_names(tmp_path):
+    batch = queue.specs(
+        "base1", ["kk_shift"], ["glimmer=meta/muse-glimmer-30b@openrouter", "starter=scripted-starter"], [101, 102]
+    )
+    assert batch["base1-kk_shift-glimmer-s101"] == (
+        "--setting kk_shift --seed 101 --agent-model openai/meta/muse-glimmer-30b --agent-provider openrouter"
+    )
+    assert batch["base1-kk_shift-starter-s102"] == "--setting kk_shift --seed 102 --agent-model scripted-starter"
+    queue.write(tmp_path, batch, ["va", "vb"])
+    assert len(list(tmp_path.glob("v?/*.args"))) == 4 and len(list((tmp_path / "va").glob("*.args"))) == 2
+    for bad in ("bad-name=m@nebius", "x=m@nowhere", "x=two words@nebius", "x=scripted-starter@nebius"):
+        with pytest.raises(ValueError):
+            queue.specs("p", ["kk_shift"], [bad], [1])
+    with pytest.raises(ValueError, match="unknown settings"):
+        queue.specs("p", ["kk_nope"], ["s=scripted-starter"], [1])
+
+
+def test_held_out_episodes_never_become_training_rows(tmp_path):
+    trajectory = {
+        "info": {},
+        "messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "t"},
+            {"role": "assistant", "content": "a"},
+        ],
+    }
+    for name, setting in (("train", "kk_shift"), ("held", "rc_far")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "trajectory.json").write_text(json.dumps(trajectory))
+        (tmp_path / name / "result.json").write_text(json.dumps({"setting": setting, "uplift": 0.1}))
+    assert len(episode_rows(tmp_path / "train")) == 1
+    assert episode_rows(tmp_path / "held") == []
+
+
+def test_an_episode_whose_services_failed_is_run_once_more_and_kept_under_its_name(tmp_path, monkeypatch):
+    codes = iter([INFRA_EXIT, 0])
+
+    def fake_run(command, **_):
+        out = Path(command[command.index("--out") + 1])
+        out.mkdir()
+        code = next(codes)
+        (out / "result.json").write_text(json.dumps({"attempt": out.name, "code": code}))
+        return SimpleNamespace(returncode=code)
+
+    monkeypatch.setattr(evaluate.subprocess, "run", fake_run)
+    folder = tmp_path / "eval-kk_shift-policy-s1"
+    assert evaluate.run_episode(folder, ["--setting", "kk_shift"], []) == 0
+    assert json.loads((folder / "result.json").read_text())["code"] == 0
+    assert json.loads((tmp_path / "eval-kk_shift-policy-s1.infra" / "result.json").read_text())["code"] == INFRA_EXIT
