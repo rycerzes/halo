@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from posttrain_broker.episode import bridge as bridge_module
+from posttrain_broker.episode import report
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
 from posttrain_broker.episode.rows import rows
 from posttrain_broker.episode.run import KeyFromEnvTextModel, make_agent, token_usage
@@ -263,3 +264,32 @@ def test_token_usage_sums_the_providers_usage_including_cached_tokens():
         ]
     )
     assert token_usage(agent) == {"calls": 2, "prompt": 200, "cached_prompt": 80, "completion": 20, "reasoning": 8}
+
+
+def test_report_groups_by_setting_and_arm_and_prices_cached_tokens(tmp_path):
+    def write(name, uplift, model, tokens):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "status").write_text("done\n")
+        result = {
+            "uplift": uplift,
+            "agent_model": model,
+            "tokens": tokens,
+            "base_hidden": {"accuracy": 0.1},
+            "final_hidden": {"accuracy": 0.1 + uplift},
+            "seconds": 600,
+        }
+        (folder / "result.json").write_text(json.dumps(result))
+
+    tokens = {"calls": 1, "prompt": 1_000_000, "cached_prompt": 900_000, "completion": 10_000, "reasoning": 0}
+    write("spread-st_shift-base-s1", 0.2, "openai/thinkingmachines/Inkling-2-Small", tokens)
+    write("spread-st_shift-base-s2", 0.4, "openai/thinkingmachines/Inkling-2-Small", tokens)
+    write("spread-st_shift-teacher-s1", 0.5, "openai/unknown/model", tokens)
+    rows = report.load(tmp_path)
+    summary = {(s["setting"], s["arm"]): s for s in report.summarize(rows)}
+    base = summary[("st_shift", "base")]
+    assert base["scored"] == 2 and abs(base["mean_uplift"] - 0.3) < 1e-9
+    # 0.1M uncached at 0.30 + 0.9M cached at 0.06 + 10k completion at 1.00 per million
+    assert abs(base["cost"] - 2 * (0.03 + 0.054 + 0.01)) < 1e-9
+    assert summary[("st_shift", "teacher")]["cost"] is None
+    assert report.parse_id("odd_name") == ("", "odd_name", "", "")

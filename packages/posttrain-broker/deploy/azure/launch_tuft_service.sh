@@ -2,7 +2,8 @@
 #   bash launch_tuft_service.sh <resource-group> <environment> <app> <model> <env-file>
 # The app scales to zero after 30 idle minutes (training state is lost then: finish an episode batch first) and
 # takes a few minutes to cold start. A fresh TuFT key is generated per launch; the URL and the key are appended to
-# <env-file> (keep it out of git) as TUFT_SERVICE_URL / TUFT_SERVICE_KEY. Needs a logged-in az CLI.
+# <env-file> (keep it out of git) as TUFT_URL_<APP> / TUFT_KEY_<APP> (APP upper-cased, - as _). MAX_LORAS (default
+# 32) caps the adapters the server holds at once: each concurrent episode can hold several. Needs a logged-in az CLI.
 set -euo pipefail
 RG=${1:?resource group}
 ENV_NAME=${2:?container apps environment}
@@ -13,7 +14,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 key="tml-$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
 export TUFT_KEY=$key
-export CONFIG_B64=$( { sed "s#Qwen/Qwen3-0.6B#$MODEL#g" "$here/tuft_bench_config.yaml"; printf 'authorized_users:\n  %s: posttrain-broker\n' "$key"; } | base64 | tr -d '\n')
+MAX_LORAS=${MAX_LORAS:-32}
+export CONFIG_B64=$( { sed -e "s#Qwen/Qwen3-0.6B#$MODEL#g" -e "s#max_loras: 8#max_loras: $MAX_LORAS#" "$here/tuft_bench_config.yaml"; printf 'authorized_users:\n  %s: posttrain-broker\n' "$key"; } | base64 | tr -d '\n')
 export ENTRY_B64=$(base64 < "$here/tuft_service_entry.sh" | tr -d '\n')
 export ENV_ID=$(az containerapp env show -g "$RG" -n "$ENV_NAME" --query id -o tsv)
 export LOCATION=$(az containerapp env show -g "$RG" -n "$ENV_NAME" --query location -o tsv)
@@ -62,5 +64,6 @@ else
 fi
 url="https://$(az containerapp show -g "$RG" -n "$APP" --query properties.configuration.ingress.fqdn -o tsv)"
 umask 077
-{ echo "TUFT_SERVICE_URL=$url"; echo "TUFT_SERVICE_KEY=$key"; } >> "$ENV_FILE"
+name=$(echo "$APP" | tr '[:lower:]-' '[:upper:]_')
+{ echo "TUFT_URL_$name=$url"; echo "TUFT_KEY_$name=$key"; } >> "$ENV_FILE"
 echo "$url"
