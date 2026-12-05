@@ -45,14 +45,25 @@ def sandbox_env(base_model: str, workspace: Path, python_bin: Path, hf_home: Pat
 
 
 def python_prefixes(python: Path) -> list[str]:
-    """Directories the sandbox must see for `python` to run: its venv and the interpreter it was made from."""
+    """Directories the sandbox must see for `python` to run: its venv, the interpreter it was made from, and every
+    directory on the executable's symlink chain (uv links venvs through a minor-version directory such as
+    `cpython-3.12-linux-x86_64-gnu` that points at the patch release; binding only the resolved path leaves that
+    link dangling inside the sandbox)."""
     out = subprocess.run(
         [str(python), "-I", "-c", "import sys; print(sys.prefix); print(sys.base_prefix)"],
         check=True,
         capture_output=True,
         text=True,
     ).stdout.split()
-    return sorted({str(Path(p).resolve()) for p in out} | {str(python.parent.parent)})
+    paths = {str(Path(p)) for p in out} | {str(Path(p).resolve()) for p in out} | {str(python.parent.parent)}
+    link = python
+    for _ in range(16):
+        if not link.is_symlink():
+            break
+        target = Path(os.readlink(link))
+        link = target if target.is_absolute() else link.parent / target
+        paths.add(str(link.parent.parent))
+    return sorted(paths)
 
 
 def bwrap_args(workspace: Path, socket_dir: Path, python: Path, hf_home: Path | None) -> list[str]:
