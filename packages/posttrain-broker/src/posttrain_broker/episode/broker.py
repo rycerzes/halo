@@ -166,19 +166,30 @@ class OwnedModels:
         return self.owns_id(path.removeprefix("tinker://").split("/", 1)[0])
 
 
+_NAMES_BASE_MODEL = (
+    "/api/v1/create_model",
+    "/api/v1/create_sampling_session",
+    "/api/v1/load_weights",
+    "/api/v1/asample",
+)
+_NAMES_WEIGHTS = ("/api/v1/load_weights", "/api/v1/create_sampling_session", "/api/v1/asample")
+
+
 def tuft_refusal(path: str, request: dict, base_model: str, owned: OwnedModels) -> str | None:
-    """Why a TuFT request must not pass, or None. Only the episode's base model and its own runs are usable."""
+    """Why a TuFT request must not pass, or None. Only the episode's base model and its own runs are usable.
+
+    JSON bodies only: `forward_backward` goes as protobuf and is not read, so its model id is unchecked. The ids it
+    could name are TuFT's uuid4 run ids, which an episode only learns for the runs it created.
+    """
     model_id = request.get("model_id")
     if model_id is not None and not owned.owns_id(str(model_id)):
         return f"model {model_id} was not created in this episode"
     requested_base = request.get("base_model")
-    if path in ("/api/v1/create_model", "/api/v1/create_sampling_session", "/api/v1/load_weights") and (
-        requested_base is not None and requested_base != base_model
-    ):
+    if path in _NAMES_BASE_MODEL and (requested_base is not None and requested_base != base_model):
         return f"this episode trains {base_model} only, not {requested_base}"
     if path == "/api/v1/create_model" and requested_base is None:
         return f"create_model must name the base model {base_model}"
-    if path in ("/api/v1/load_weights", "/api/v1/create_sampling_session"):
+    if path in _NAMES_WEIGHTS:
         for field_name in ("path", "model_path"):
             weights = request.get(field_name)
             if weights is not None and not owned.owns_path(str(weights)):

@@ -167,6 +167,12 @@ def test_proxy_refuses_runs_and_checkpoints_this_episode_did_not_create(episode)
             "sample own": client.post(
                 "/api/v1/create_sampling_session", json={"model_path": "tinker://own-run/sampler_weights/a"}
             ),
+            "asample foreign": client.post(
+                "/api/v1/asample", json={"model_path": "tinker://other/sampler_weights/a", "num_samples": 1}
+            ),
+            "asample other base": client.post(
+                "/api/v1/asample", json={"base_model": "Qwen/Qwen3-1.7B", "num_samples": 1}
+            ),
         }
     assert {name: r.status_code for name, r in codes.items()} == {
         "train foreign": 403,
@@ -175,6 +181,8 @@ def test_proxy_refuses_runs_and_checkpoints_this_episode_did_not_create(episode)
         "load own": 200,
         "sample foreign": 403,
         "sample own": 200,
+        "asample foreign": 403,
+        "asample other base": 403,
     }
     assert state.meter.usage.training_runs == 1
 
