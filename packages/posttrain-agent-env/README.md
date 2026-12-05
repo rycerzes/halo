@@ -42,11 +42,12 @@ from posttrain_agent_env import CallToolAction, PosttrainAgentEnv
 
 with PosttrainAgentEnv(base_url="http://localhost:8000").sync() as env:
     obs = env.reset(task="string_transform", tier=1, optim_steps=30, wall_seconds=1800)
-    print(obs.observation.metadata["task"])          # TASK.md
+    print(obs.observation.metadata["task"])  # TASK.md
     env.step(CallToolAction(tool_name="terminal", arguments={"command": "python3 starter_rl.py --steps 3"}))
     ...
-    result = env.step(CallToolAction(tool_name="terminal",
-                                     arguments={"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"}))
+    result = env.step(
+        CallToolAction(tool_name="terminal", arguments={"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"})
+    )
     print(result.reward)
 ```
 

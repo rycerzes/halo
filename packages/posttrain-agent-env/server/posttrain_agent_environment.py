@@ -35,6 +35,7 @@ except ImportError:  # pragma: no cover
     from models import PosttrainAgentState
 
 _BUDGET_FIELDS = {f.name for f in fields(Budget)}
+SCORING_MARGIN_S = 1200.0  # scoring the base model and the submission on the hidden split at the end
 _CONFIG_FIELDS = {f.name for f in fields(SessionConfig)} - {"budget"}
 
 
@@ -143,6 +144,15 @@ class PosttrainAgentEnvironment(MCPEnvironment):
             metadata={"error": f"Unknown action type {type(action).__name__}; use CallToolAction or ListToolsAction."},
         )
 
+    def _tool_timeout(self, timeout_s: float | None) -> float | None:
+        """A command may run for the episode's command timeout, and the last one also scores the hidden split.
+
+        Without this, OpenEnv's 30 s default for a tool call cuts off every training command.
+        """
+        if timeout_s is not None or self._session is None:
+            return timeout_s
+        return self._session.config.command_timeout + SCORING_MARGIN_S
+
     def _finalize(self, obs: Observation) -> Observation:
         if self._state.result is not None:
             obs.done = True
@@ -151,11 +161,11 @@ class PosttrainAgentEnvironment(MCPEnvironment):
 
     def step(self, action: Action, timeout_s: float | None = None, **kwargs: Any) -> Observation:
         self._state.step_count += 1
-        return self._finalize(super().step(action, timeout_s=timeout_s, **kwargs))
+        return self._finalize(super().step(action, timeout_s=self._tool_timeout(timeout_s), **kwargs))
 
     async def step_async(self, action: Action, timeout_s: float | None = None, **kwargs: Any) -> Observation:
         self._state.step_count += 1
-        return self._finalize(await super().step_async(action, timeout_s=timeout_s, **kwargs))
+        return self._finalize(await super().step_async(action, timeout_s=self._tool_timeout(timeout_s), **kwargs))
 
     @property
     def state(self) -> PosttrainAgentState:

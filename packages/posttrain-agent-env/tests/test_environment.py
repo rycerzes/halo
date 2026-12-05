@@ -4,7 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 from minisweagent.exceptions import Submitted
+from openenv.core.env_server.mcp_environment import MCPEnvironment
 from openenv.core.env_server.mcp_types import CallToolAction, ListToolsAction
+from posttrain_agent_env import PosttrainAgentEnv
 from posttrain_agent_env.harness import OpenEnvTerminal, tool_text
 from posttrain_agent_env.server.posttrain_agent_environment import PosttrainAgentEnvironment, session_config
 from posttrain_broker.episode.broker import Budget
@@ -120,3 +122,22 @@ def test_minisweagent_adapter_maps_output_and_raises_submitted_at_the_end(env):
     with pytest.raises(Submitted):
         terminal.execute({"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"})
     assert terminal.reward == 0.25
+
+
+def test_tool_calls_get_the_command_timeout_not_openenvs_30_s(env, monkeypatch):
+    seen = []
+    original = MCPEnvironment.step
+
+    def spy(self, action, timeout_s=None, **kwargs):
+        seen.append(timeout_s)
+        return original(self, action, timeout_s=timeout_s, **kwargs)
+
+    monkeypatch.setattr(MCPEnvironment, "step", spy)
+    env.reset(task="string_transform", command_timeout=900)
+    _call(env, "ls")
+    env.step(CallToolAction(tool_name="terminal", arguments={"command": "ls"}), timeout_s=5)
+    assert seen == [900 + 1200.0, 5]
+
+
+def test_client_waits_long_enough_for_a_training_command():
+    assert PosttrainAgentEnv(base_url="http://localhost:1")._message_timeout == 3600.0
