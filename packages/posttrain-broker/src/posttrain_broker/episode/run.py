@@ -17,15 +17,18 @@ from pathlib import Path
 import yaml
 from minisweagent.agents.default import DefaultAgent
 from minisweagent.models import get_model
-from minisweagent.models.litellm_textbased_model import LitellmTextbasedModel
+from minisweagent.models.litellm_model import LitellmModel
+from minisweagent.models.litellm_textbased_model import LitellmTextbasedModel, LitellmTextbasedModelConfig
 from minisweagent.models.test_models import DeterministicModel, make_output
 
 from posttrain_broker.episode.broker import Budget
+from posttrain_broker.episode.history import visible_history
 from posttrain_broker.episode.session import EpisodeSession, Infrastructure, SessionConfig
 from posttrain_broker.episode.workspace import TUFT_PORT
 from posttrain_broker.tasks import SCREENABLE
 
 AGENT_CONFIG = Path(__file__).with_name("agent.yaml")
+HISTORY_CHARS = 40000  # about 10-12k tokens of earlier turns, so a training row stays within 16k tokens
 
 
 SMOKE_COMMANDS = (
@@ -39,11 +42,24 @@ SMOKE_COMMANDS = (
 )
 
 
+class EpisodeModelConfig(LitellmTextbasedModelConfig):
+    history_chars: int = 0
+    """Characters of earlier turns the model sees (`history.visible_history`); 0 shows them all. Saved with the
+    model's config in trajectory.json, where `rows.py` reads it back."""
+
+
 class KeyFromEnvTextModel(LitellmTextbasedModel):
-    """mini-swe-agent's text-mode model with the API key read from AGENT_API_KEY on each request.
+    """mini-swe-agent's text-mode model with the API key read from AGENT_API_KEY on each request, shown only the
+    history that fits in `history_chars`.
 
     A key in `model_kwargs` would be written into trajectory.json with the rest of the model's config.
     """
+
+    def __init__(self, **kwargs):
+        LitellmModel.__init__(self, config_class=EpisodeModelConfig, **kwargs)
+
+    def query(self, messages, **kwargs):
+        return super().query(visible_history(messages, self.config.history_chars), **kwargs)
 
     def _query(self, messages, **kwargs):
         return super()._query(messages, api_key=os.environ.get("AGENT_API_KEY", ""), **kwargs)
@@ -74,7 +90,9 @@ def scripted_model(observation_template: str):
     return DeterministicModel(outputs=outputs, observation_template=observation_template)
 
 
-def make_agent(model_name: str, api_base: str, environment, trajectory: Path, limits: dict):
+def make_agent(
+    model_name: str, api_base: str, environment, trajectory: Path, limits: dict, history_chars: int = HISTORY_CHARS
+):
     config = yaml.safe_load(AGENT_CONFIG.read_text())
     if model_name == "scripted":
         model = scripted_model(config["model"]["observation_template"])
@@ -86,6 +104,7 @@ def make_agent(model_name: str, api_base: str, environment, trajectory: Path, li
             "api_base": api_base,
         },
         "cost_tracking": "ignore_errors",
+        "history_chars": history_chars,
         "model_class": f"{__name__}.KeyFromEnvTextModel",
     }
     model = get_model(model_name, model_config)
@@ -115,6 +134,9 @@ def main() -> None:
     parser.add_argument("--dev-evals", type=int, default=8)
     parser.add_argument("--hidden-items", type=int, default=200)
     parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument(
+        "--history-chars", type=int, default=HISTORY_CHARS, help="characters of earlier turns shown; 0 shows all"
+    )
     args = parser.parse_args()
 
     args.out.mkdir(parents=True, exist_ok=False)
@@ -144,6 +166,7 @@ def main() -> None:
             session.environment,
             args.out / "trajectory.json",
             {"step_limit": args.step_limit, "wall_time_limit_seconds": args.wall_seconds},
+            args.history_chars,
         )
         exit_info = agent.run(task=session.task_text)
     finally:

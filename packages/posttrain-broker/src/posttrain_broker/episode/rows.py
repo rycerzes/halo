@@ -3,7 +3,7 @@
 `python -m posttrain_broker.episode.rows <episode dir> [...] > rows.jsonl`
 
 Each row is a conversational prompt-completion pair: `prompt` is every message the agent's model saw before the
-decision (system, task, earlier actions and observations, verbatim), `completion` is the assistant message it
+decision (system, task, the earlier actions and observations that fit its history limit, verbatim), `completion` is the assistant message it
 produced. Rows carry the episode's id, turn index, exit status and hidden-split uplift so a later step can filter
 them for SFT or attach rewards for offline GRPO. `error` marks a decision whose command failed (non-zero return code)
 or raised (for example a timeout), so SFT can mask that turn while keeping the rest of the episode. Nothing is
@@ -14,6 +14,8 @@ import json
 import re
 import sys
 from pathlib import Path
+
+from posttrain_broker.episode.history import visible_history
 
 _KEEP = ("role", "content", "tool_calls", "tool_call_id", "name")
 _RETURNCODE = re.compile(r"<returncode>(-?\d+)</returncode>")
@@ -35,6 +37,7 @@ def failed(observation: dict | None) -> bool:
 def rows(trajectory: dict, result: dict | None, episode_id: str) -> list[dict]:
     """Split a mini-swe-agent trajectory into one row per assistant message."""
     messages = [m for m in trajectory["messages"] if m.get("role") != "exit"]
+    history_chars = trajectory.get("info", {}).get("config", {}).get("model", {}).get("history_chars", 0)
     out = []
     for index, message in enumerate(messages):
         if message.get("role") != "assistant":
@@ -43,7 +46,7 @@ def rows(trajectory: dict, result: dict | None, episode_id: str) -> list[dict]:
             {
                 "episode": episode_id,
                 "turn": len(out),
-                "prompt": [_clean(m) for m in messages[:index]],
+                "prompt": [_clean(m) for m in visible_history(messages[:index], history_chars)],
                 "completion": [_clean(message)],
                 "error": failed(messages[index + 1] if index + 1 < len(messages) else None),
                 "exit_status": trajectory.get("info", {}).get("exit_status", ""),

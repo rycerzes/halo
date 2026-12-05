@@ -10,9 +10,11 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from minisweagent.exceptions import Submitted
+from minisweagent.models.litellm_textbased_model import LitellmTextbasedModel
 from posttrain_broker.episode import bridge as bridge_module
 from posttrain_broker.episode import report
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
+from posttrain_broker.episode.history import visible_history
 from posttrain_broker.episode.rows import rows
 from posttrain_broker.episode.run import KeyFromEnvTextModel, make_agent, token_usage
 from posttrain_broker.episode.sandbox import (
@@ -450,3 +452,46 @@ def test_every_observation_shows_the_time_budget_and_actions_left(tmp_path):
     assert "training runs 3 of 4; dev_eval calls 8 of 8" in observations[0]
     assert "<actions_left>9 of 10</actions_left>" in observations[0]
     assert "<actions_left>8 of 10</actions_left>" in observations[1]
+
+
+def _conversation(turns: int, size: int) -> list[dict]:
+    messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "TASK"}]
+    for i in range(turns):
+        messages += [{"role": "assistant", "content": f"a{i}" + "x" * size}, {"role": "user", "content": f"o{i}"}]
+    return messages
+
+
+def test_visible_history_keeps_system_task_and_the_latest_turns_that_fit():
+    messages = _conversation(turns=10, size=98)  # each turn is about 102 characters
+    assert visible_history(messages, 0) == messages
+    assert visible_history(messages, 10_000) == messages
+    shown = visible_history(messages, 350)
+    assert shown[0] == messages[0]
+    assert shown[1]["content"].startswith("TASK") and "7 earlier actions" in shown[1]["content"]
+    assert [m["content"][:2] for m in shown[2:]] == ["a7", "o7", "a8", "o8", "a9", "o9"]
+    assert messages[1]["content"] == "TASK"  # the trajectory itself is not changed
+    huge = _conversation(turns=3, size=5000)
+    assert [m["content"][:2] for m in visible_history(huge, 100)[2:]] == ["a2", "o2"]
+
+
+def test_the_model_sees_and_the_rows_hold_the_same_trimmed_history(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(LitellmTextbasedModel, "query", lambda self, messages, **kw: seen.append(messages) or {})
+
+    class _Env:
+        def get_template_vars(self, **kwargs):
+            return kwargs
+
+        def serialize(self):
+            return {}
+
+    agent = make_agent("openai/m", "http://localhost:1/v1", _Env(), tmp_path / "t.json", {}, history_chars=350)
+    messages = _conversation(turns=10, size=98)
+    agent.model.query(messages)
+    assert seen[0] == visible_history(messages, 350) and len(seen[0]) == 8
+    trajectory = {
+        "info": agent.model.serialize()["info"],
+        "messages": [*messages, {"role": "assistant", "content": "next"}],
+    }
+    last = rows(trajectory, None, "ep")[-1]
+    assert last["prompt"] == seen[0]
