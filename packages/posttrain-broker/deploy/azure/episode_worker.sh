@@ -45,6 +45,7 @@ while true; do
   args=$(cat "$OUT/queues/$QUEUE/$claimed.args")
   local_out=$W/ep/$claimed
   dest="$OUT/results/$claimed"
+  rm -rf "$local_out"  # left over from an interrupted earlier attempt at the same episode
   mkdir -p "$dest"
   echo "EPISODE_START $claimed $args"
   # shellcheck disable=SC2086
