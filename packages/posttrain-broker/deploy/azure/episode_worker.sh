@@ -49,13 +49,12 @@ while true; do
   mkdir -p "$dest"
   echo "EPISODE_START $claimed $args"
   # shellcheck disable=SC2086
-  if HF_HOME="$W/hf" MSWEA_SILENT_STARTUP=1 "$W/host/bin/python" -W ignore -m posttrain_broker.episode.run $args \
-      $local_flag --out "$local_out" --tuft-url "$TUFT_URL" --sandbox-python "$W/sbx/bin/python" --hf-home "$W/hf" \
-      > "$W/$claimed.log" 2>&1; then
-    status=done
-  else
-    status=failed
-  fi
+  code=0
+  HF_HOME="$W/hf" MSWEA_SILENT_STARTUP=1 "$W/host/bin/python" -W ignore -m posttrain_broker.episode.run $args \
+    $local_flag --out "$local_out" --tuft-url "$TUFT_URL" --sandbox-python "$W/sbx/bin/python" --hf-home "$W/hf" \
+    > "$W/$claimed.log" 2>&1 || code=$?
+  # 3: a service failed (run.py's INFRA_EXIT), so the episode says nothing about the agent and is rerun.
+  case $code in 0) status=done ;; 3) status=infra ;; *) status=failed ;; esac
   tail -n 60 "$W/$claimed.log" > "$dest/log_tail.txt"
   for f in result.json trajectory.json; do [ -f "$local_out/$f" ] && cp "$local_out/$f" "$dest/"; done
   if [ -d "$local_out/workspace" ]; then

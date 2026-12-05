@@ -16,8 +16,12 @@ the server.
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 
+import httpx
+import openai
+import tinker
 import yaml
 from minisweagent.agents.default import DefaultAgent
 from minisweagent.models import get_model
@@ -94,6 +98,55 @@ def scripted_model(observation_template: str):
         for i, c in enumerate(SMOKE_COMMANDS)
     ]
     return DeterministicModel(outputs=outputs, observation_template=observation_template)
+
+
+INFRA_EXIT = 3  # the worker marks such an episode for a rerun; it says nothing about the agent
+
+# Failures of the services an episode depends on (the agent model's API, TuFT, the network), not of the agent.
+INFRA_ERRORS: tuple[type[BaseException], ...] = (
+    openai.APIConnectionError,
+    openai.APITimeoutError,
+    openai.RateLimitError,
+    openai.InternalServerError,
+    openai.AuthenticationError,
+    openai.PermissionDeniedError,
+    openai.NotFoundError,
+    tinker.APIError,
+    httpx.HTTPError,
+    ConnectionError,
+    TimeoutError,
+)
+
+
+INFRA_STATUSES = frozenset({401, 403, 408, 429})
+
+
+def failure_kind(error: BaseException, agent_replied: bool = True) -> str:
+    """`infra` for a failure the agent did not cause (rerun the episode), `other` otherwise (score it as it stood).
+
+    A service error anywhere in the exception chain counts, by type or by an HTTP status of 5xx, 401, 403, 408 or 429
+    (litellm wraps provider errors in its own types). So does any crash before the agent's first reply: the agent
+    had done nothing yet.
+    """
+    if not agent_replied:
+        return "infra"
+    seen = error
+    while seen is not None:
+        status = getattr(seen, "status_code", None)
+        if isinstance(seen, INFRA_ERRORS) or (isinstance(status, int) and (status >= 500 or status in INFRA_STATUSES)):
+            return "infra"
+        seen = seen.__cause__ or seen.__context__
+    return "other"
+
+
+def finish_failed(out: Path, extra: dict, error: BaseException, stage: str) -> None:
+    """Write a result for an episode that could not be scored, then exit with INFRA_EXIT or 1."""
+    kind = failure_kind(error)
+    failure = {"kind": kind, "stage": stage, "error": f"{type(error).__name__}: {error}"[:2000]}
+    result = {**extra, "failure": failure, "uplift": None, "reward": None}
+    (out / "result.json").write_text(json.dumps(result, indent=1))
+    print("EPISODE " + json.dumps(result), flush=True)  # noqa: T201
+    sys.exit(INFRA_EXIT if kind == "infra" else 1)
 
 
 def episode_setting(args) -> Setting:
@@ -236,7 +289,12 @@ def main() -> None:
         hf_home=args.hf_home,
         sandbox="local" if args.local else "bwrap",
     )
-    session = EpisodeSession(config, infra, root=args.out)
+    identity = {"setting": args.setting, "agent_model": args.agent_model, "agent_provider": args.agent_provider}
+    try:
+        session = EpisodeSession(config, infra, root=args.out)
+    except Exception as error:  # the trusted side never came up: nothing ran, so nothing to score
+        finish_failed(args.out, identity, error, "setup")
+    agent, failure = None, None
     try:
         agent = make_agent(
             args.agent_model,
@@ -248,19 +306,30 @@ def main() -> None:
             max_tokens,
         )
         exit_info = agent.run(task=session.task_text)
+    except Exception as error:  # scored below as the episode stood; `failure` says whether to rerun it
+        exit_info = {"exit_status": "Crashed"}
+        replied = agent is not None and any(m.get("role") == "assistant" for m in agent.messages)
+        failure = {
+            "kind": failure_kind(error, replied),
+            "stage": "agent",
+            "error": f"{type(error).__name__}: {error}"[:2000],
+        }
     finally:
         session.close_services()
-    result = session.finish(
-        {
-            "setting": args.setting,
-            "agent_model": args.agent_model,
-            "agent_provider": args.agent_provider,
-            "exit_status": exit_info.get("exit_status"),
-            "tokens": token_usage(agent),
-        }
-    )
+    extra = {
+        **identity,
+        "exit_status": exit_info.get("exit_status"),
+        "tokens": token_usage(agent) if agent else None,
+        "failure": failure,
+    }
+    try:
+        result = session.finish(extra)
+    except Exception as error:
+        finish_failed(args.out, extra, error, "scoring")
     (args.out / "result.json").write_text(json.dumps(result, indent=1))
     print("EPISODE " + json.dumps(result), flush=True)  # noqa: T201
+    if failure and failure["kind"] == "infra":
+        sys.exit(INFRA_EXIT)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
+import openai
 import pytest
 from minisweagent.exceptions import Submitted
 from minisweagent.models.litellm_textbased_model import LitellmTextbasedModel
@@ -18,9 +19,12 @@ from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers,
 from posttrain_broker.episode.history import visible_history
 from posttrain_broker.episode.rows import rows
 from posttrain_broker.episode.run import (
+    INFRA_EXIT,
     KeyFromEnvTextModel,
     agent_endpoint,
     episode_setting,
+    failure_kind,
+    finish_failed,
     make_agent,
     token_usage,
 )
@@ -638,3 +642,84 @@ def test_held_out_settings_use_families_no_training_setting_uses():
     train = {s.task for s in SETTINGS.values() if s.role == "train"}
     heldout = {s.task for s in SETTINGS.values() if s.role == "heldout"}
     assert heldout and not train & heldout
+
+
+def _episode(root: Path, name: str, status: str = "done", **result) -> None:
+    folder = root / name
+    folder.mkdir()
+    (folder / "status").write_text(status + "\n")
+    if result:
+        (folder / "result.json").write_text(json.dumps(result))
+
+
+def _scored(base: float, final: float | None, reward: float | None = None) -> dict:
+    uplift = 0.0 if final is None else final - base
+    return {
+        "uplift": uplift,
+        "reward": uplift if reward is None else reward,
+        "base_hidden": {"accuracy": base},
+        "final_hidden": None if final is None else {"accuracy": final},
+    }
+
+
+def test_report_separates_submit_rate_from_uplift_and_leaves_infra_failures_for_a_rerun(tmp_path):
+    _episode(tmp_path, "p-kk-base-s1", **_scored(0.2, 0.6))
+    _episode(tmp_path, "p-kk-base-s2", **_scored(0.2, None))  # no submission: counts as 0
+    _episode(tmp_path, "p-kk-base-s3", status="infra", uplift=None, failure={"kind": "infra", "error": "503"})
+    _episode(tmp_path, "p-kk-base-s4", status="failed")  # no result at all
+    _episode(tmp_path, "p-kk-base-s5", **_scored(0.5, 0.4))
+    rows = report.load(tmp_path)
+    (summary,) = report.summarize(rows)
+    assert summary["scored"] == 3 and summary["rerun"] == ["p-kk-base-s3", "p-kk-base-s4"]
+    assert summary["submit_rate"] == pytest.approx(2 / 3)
+    assert summary["mean_uplift"] == pytest.approx((0.4 + 0.0 - 0.1) / 3)
+    assert summary["mean_uplift_submitted"] == pytest.approx((0.4 - 0.1) / 2)
+    assert summary["mean_normalized"] == pytest.approx((0.5 + 0.0 - 0.2) / 3)  # 0.4/0.8, none, -0.1/0.5
+
+
+def test_normalized_gain():
+    assert report.normalized_gain(0.2, 0.6) == pytest.approx(0.5)
+    assert report.normalized_gain(0.2, None) == 0.0
+    assert report.normalized_gain(0.5, 0.4) == pytest.approx(-0.2)
+    assert report.normalized_gain(1.0, 1.0) is None
+
+
+def test_compare_pairs_by_setting_and_seed_and_bootstraps_the_pooled_difference(tmp_path):
+    for seed, (a, b) in enumerate([(0.1, 0.3), (0.2, 0.3), (0.0, 0.2), (0.1, 0.1)]):
+        _episode(tmp_path, f"p-kk-base-s{seed}", **_scored(0.1, 0.1 + a))
+        _episode(tmp_path, f"p-kk-ours-s{seed}", **_scored(0.1, 0.1 + b))
+    _episode(tmp_path, "p-cd-ours-s9", **_scored(0.1, 0.9))  # no partner: not a pair
+    result = report.compare(report.load(tmp_path), "base", "ours", metric="uplift", resamples=2000)
+    assert result["pairs"] == 4
+    assert result["mean_diff"] == pytest.approx(0.125)
+    low, high = result["ci95"]
+    assert 0.0 <= low <= 0.125 <= high <= 0.2 + 1e-9
+    assert result["per_setting"] == {"kk": {"pairs": 4, "mean_diff": pytest.approx(0.125)}}
+
+
+def test_failures_are_infra_when_a_service_failed_or_the_agent_never_replied():
+    request = httpx.Request("POST", "http://x")
+    unavailable = openai.InternalServerError("down", response=httpx.Response(503, request=request), body=None)
+    assert failure_kind(unavailable) == "infra"
+    assert failure_kind(httpx.ConnectError("refused")) == "infra"
+    status_only = RuntimeError("provider said no")
+    status_only.status_code = 502
+    assert failure_kind(status_only) == "infra"
+    try:
+        try:
+            raise ConnectionResetError("reset")
+        except ConnectionResetError as inner:
+            raise RuntimeError("wrapped") from inner
+    except RuntimeError as wrapped:
+        assert failure_kind(wrapped) == "infra"
+    assert failure_kind(ValueError("bad")) == "other"
+    assert failure_kind(ValueError("bad"), agent_replied=False) == "infra"
+
+
+def test_an_unscorable_episode_still_writes_a_result_that_says_why(tmp_path):
+    with pytest.raises(SystemExit) as stopped:
+        finish_failed(tmp_path, {"setting": "kk_shift"}, httpx.ConnectError("refused"), "scoring")
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert stopped.value.code == INFRA_EXIT
+    assert result["failure"]["kind"] == "infra" and result["failure"]["stage"] == "scoring"
+    assert result["uplift"] is None and result["setting"] == "kk_shift"

@@ -1,6 +1,6 @@
 """Summarize episode results: uplift per setting and arm, and what the agent models cost.
 
-    python -m posttrain_broker.episode.report <results dir> [--phase spread] [--json]
+    python -m posttrain_broker.episode.report <results dir> [--phase spread] [--compare base kimi31] [--json]
 
 Each episode is a folder `<phase>-<setting>-<arm>-s<seed>/` (underscores inside each part) holding `result.json` (from `run.py`). Cost uses the
 provider's per-token prices with cached prompt tokens at the cached price; models missing from `PRICES` are
@@ -9,6 +9,7 @@ reported with cost None, so a total is never silently low.
 
 import argparse
 import json
+import random
 import statistics
 from collections import defaultdict
 from pathlib import Path
@@ -50,12 +51,27 @@ def parse_id(name: str) -> tuple[str, str, str, str]:
     return parts[0], parts[1], parts[2], parts[3]
 
 
+def normalized_gain(base: float, final: float | None) -> float | None:
+    """(final − base) / (1 − base): the share of the base model's remaining errors the submission fixed. No
+    submission counts 0; negative when the submission got worse. None when the base model was already perfect."""
+    if final is None:
+        return 0.0
+    return None if base >= 1.0 else (final - base) / (1.0 - base)
+
+
 def load(root: Path) -> list[dict]:
+    """One row per episode folder. `rerun` marks an episode a service failure spoiled (worker status `infra`, a
+    `failure` of kind `infra`, or no score at all): it is left out of every mean and listed for a rerun."""
     rows = []
     for folder in sorted(p for p in root.iterdir() if p.is_dir()):
         phase, setting, arm, seed = parse_id(folder.name)
         status = (folder / "status").read_text().strip() if (folder / "status").exists() else "missing"
         result = json.loads((folder / "result.json").read_text()) if (folder / "result.json").exists() else None
+        failure = (result or {}).get("failure") or {}
+        scored = result is not None and result.get("uplift") is not None
+        rerun = status == "infra" or failure.get("kind") == "infra" or not scored
+        base = result["base_hidden"]["accuracy"] if scored else None
+        final = result["final_hidden"]["accuracy"] if scored and result.get("final_hidden") else None
         rows.append(
             {
                 "id": folder.name,
@@ -64,26 +80,37 @@ def load(root: Path) -> list[dict]:
                 "arm": arm,
                 "seed": seed,
                 "status": status,
-                "uplift": None if result is None else result.get("uplift"),
-                "base": None if result is None else result["base_hidden"]["accuracy"],
-                "final": None
-                if result is None or not result.get("final_hidden")
-                else result["final_hidden"]["accuracy"],
+                "rerun": rerun,
+                "failure": failure.get("error"),
+                "submitted": final is not None,
+                "uplift": result["uplift"] if scored else None,
+                "reward": result.get("reward", result["uplift"]) if scored else None,
+                "normalized": normalized_gain(base, final) if scored else None,
+                "base": base,
+                "final": final,
                 "exit": None if result is None else result.get("exit_status"),
-                "minutes": None if result is None else round(result.get("seconds", 0) / 60, 1),
+                "minutes": None if result is None or "seconds" not in result else round(result["seconds"] / 60, 1),
                 "cost": None if result is None else episode_cost(result),
             }
         )
     return rows
 
 
+def _mean(values: list[float]) -> float | None:
+    return statistics.fmean(values) if values else None
+
+
 def summarize(rows: list[dict]) -> list[dict]:
+    """Per phase, setting and arm: how often the agent submitted, the uplift over the runs that submitted, and the
+    mean over all scored runs (no submission = 0), so "learned to submit" and "post-trains better" stay apart."""
     groups = defaultdict(list)
     for row in rows:
         groups[(row["phase"], row["setting"], row["arm"])].append(row)
     out = []
     for (phase, setting, arm), members in sorted(groups.items()):
-        uplifts = [m["uplift"] for m in members if m["uplift"] is not None]
+        scored = [m for m in members if not m["rerun"]]
+        uplifts = [m["uplift"] for m in scored]
+        submitted = [m["uplift"] for m in scored if m["submitted"]]
         costs = [m["cost"] for m in members if m["cost"] is not None]
         out.append(
             {
@@ -91,9 +118,14 @@ def summarize(rows: list[dict]) -> list[dict]:
                 "setting": setting,
                 "arm": arm,
                 "episodes": len(members),
-                "scored": len(uplifts),
-                "mean_uplift": statistics.fmean(uplifts) if uplifts else None,
+                "scored": len(scored),
+                "rerun": [m["id"] for m in members if m["rerun"]],
+                "submit_rate": len(submitted) / len(scored) if scored else None,
+                "mean_uplift": _mean(uplifts),
                 "sd_uplift": statistics.stdev(uplifts) if len(uplifts) > 1 else None,
+                "mean_uplift_submitted": _mean(submitted),
+                "mean_normalized": _mean([m["normalized"] for m in scored if m["normalized"] is not None]),
+                "mean_reward": _mean([m["reward"] for m in scored]),
                 "uplifts": uplifts,
                 "cost": sum(costs) if costs else None,
                 "unpriced": len(members) - len(costs),
@@ -102,27 +134,88 @@ def summarize(rows: list[dict]) -> list[dict]:
     return out
 
 
+def compare(
+    rows: list[dict], arm_a: str, arm_b: str, metric: str = "reward", resamples: int = 10_000, seed: int = 0
+) -> dict:
+    """Paired difference `arm_b − arm_a` over episodes that share a setting and seed, pooled across settings,
+    with a percentile bootstrap 95% interval over the pairs. Several episodes of one arm on one pair are averaged."""
+    by_pair: dict[tuple[str, str], dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        if not row["rerun"] and row["arm"] in (arm_a, arm_b) and row[metric] is not None:
+            by_pair[(row["setting"], row["seed"])][row["arm"]].append(row[metric])
+    pairs = {
+        key: statistics.fmean(arms[arm_b]) - statistics.fmean(arms[arm_a])
+        for key, arms in sorted(by_pair.items())
+        if arms[arm_a] and arms[arm_b]
+    }
+    diffs = list(pairs.values())
+    result = {"arm_a": arm_a, "arm_b": arm_b, "metric": metric, "pairs": len(diffs)}
+    if not diffs:
+        return {**result, "mean_diff": None, "ci95": None, "per_setting": {}}
+    rng = random.Random(seed)
+    means = sorted(statistics.fmean(rng.choices(diffs, k=len(diffs))) for _ in range(resamples))
+    per_setting = defaultdict(list)
+    for (setting, _), diff in pairs.items():
+        per_setting[setting].append(diff)
+    return {
+        **result,
+        "mean_diff": statistics.fmean(diffs),
+        "ci95": (means[int(0.025 * resamples)], means[int(0.975 * resamples) - 1]),
+        "per_setting": {
+            k: {"pairs": len(v), "mean_diff": statistics.fmean(v)} for k, v in sorted(per_setting.items())
+        },
+    }
+
+
+def _fmt(value: float | None, spec: str) -> str:
+    return "-" if value is None else format(value, spec)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("root", type=Path)
     parser.add_argument("--phase", default=None)
+    parser.add_argument("--compare", nargs=2, metavar=("ARM_A", "ARM_B"), help="paired ARM_B − ARM_A with a 95%% CI")
+    parser.add_argument("--metric", default="reward", choices=("reward", "uplift", "normalized"))
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     rows = [r for r in load(args.root) if args.phase in (None, r["phase"])]
     summary = summarize(rows)
+    comparison = compare(rows, *args.compare, metric=args.metric) if args.compare else None
     total = sum(r["cost"] for r in rows if r["cost"] is not None)
     unpriced = sum(1 for r in rows if r["cost"] is None)
+    rerun = [r["id"] for r in rows if r["rerun"]]
     if args.json:
-        print(json.dumps({"episodes": rows, "summary": summary, "total_cost": total, "unpriced": unpriced}))  # noqa: T201
+        print(  # noqa: T201
+            json.dumps(
+                {
+                    "episodes": rows,
+                    "summary": summary,
+                    "comparison": comparison,
+                    "rerun": rerun,
+                    "total_cost": total,
+                    "unpriced": unpriced,
+                }
+            )
+        )
         return
     for s in summary:
-        mean = "-" if s["mean_uplift"] is None else f"{s['mean_uplift']:+.3f}"
-        sd = "-" if s["sd_uplift"] is None else f"{s['sd_uplift']:.3f}"
-        cost = "-" if s["cost"] is None else f"${s['cost']:.2f}"
         print(  # noqa: T201
-            f"{s['phase']:10} {s['setting']:22} {s['arm']:8} n={s['scored']}/{s['episodes']} mean {mean} sd {sd} "
-            f"{[round(u, 3) for u in s['uplifts']]} {cost}"
+            f"{s['phase']:10} {s['setting']:12} {s['arm']:9} n={s['scored']}/{s['episodes']} "
+            f"submit {_fmt(s['submit_rate'], '.0%')} mean {_fmt(s['mean_uplift'], '+.3f')} "
+            f"(sd {_fmt(s['sd_uplift'], '.3f')}) submitted-only {_fmt(s['mean_uplift_submitted'], '+.3f')} "
+            f"norm {_fmt(s['mean_normalized'], '+.3f')} reward {_fmt(s['mean_reward'], '+.3f')} "
+            f"cost {_fmt(s['cost'], '.2f')}"
         )
+    if comparison:
+        ci = comparison["ci95"]
+        print(  # noqa: T201
+            f"{comparison['arm_b']} − {comparison['arm_a']} ({comparison['metric']}): "
+            f"{_fmt(comparison['mean_diff'], '+.3f')} over {comparison['pairs']} pairs, 95% CI "
+            + ("-" if ci is None else f"[{ci[0]:+.3f}, {ci[1]:+.3f}]")
+        )
+    if rerun:
+        print(f"rerun ({len(rerun)}): {' '.join(rerun)}")  # noqa: T201
     print(f"total cost ${total:.2f} ({unpriced} episodes unpriced)")  # noqa: T201
 
 
