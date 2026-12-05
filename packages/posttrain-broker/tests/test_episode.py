@@ -98,8 +98,16 @@ def test_proxy_refuses_other_paths(episode):
     servers, _, seen, _ = episode
     with _uds_client(servers.tuft_socket) as client:
         response = client.get("/api/v1/training_runs")
-    assert response.status_code == 403
+        posted = client.post("/api/v1/samplers/abc", json={})
+    assert response.status_code == 403 and posted.status_code == 403
     assert seen == []
+
+
+def test_proxy_allows_the_sampler_lookup_get_tokenizer_makes(episode):
+    servers, _, seen, _ = episode
+    with _uds_client(servers.tuft_socket) as client:
+        response = client.get("/api/v1/samplers/9f1c-session-3")
+    assert response.status_code == 200 and seen[0].url.path == "/api/v1/samplers/9f1c-session-3"
 
 
 def test_proxy_charges_steps_and_samples_against_the_budget(episode):
@@ -743,8 +751,9 @@ def test_the_no_agent_baseline_runs_the_starter_twice_and_submits_its_sampler(tm
 
     agent = make_agent("scripted-starter", "", _Env(), tmp_path / "t.json", {"step_limit": 10})
     assert agent.run(task="TASK")["exit_status"] == "Submitted"
-    assert [c.split()[0] for c in ran] == ["python3", "python3", "submit", "echo"]
-    assert "--resume" in ran[1] and "run1.log" in ran[1] and "run2.log" in ran[2]
+    assert [c.split()[0] for c in ran] == ["python3", "python3", "python3", "submit", "echo"]
+    assert "run1.log" in ran[1] and "run2.log" in ran[2] and "run3.log" in ran[3]
+    assert all("--resume" in c for c in ran[1:3])
 
 
 def test_eval_seeds_pair_the_two_runs_and_name_folders_the_report_reads():

@@ -44,6 +44,14 @@ ALLOWED_TUFT_PATHS = frozenset(
         "/api/v1/telemetry",
     }
 )
+# Read-only lookups whose path carries an id: `SamplingClient.get_tokenizer()` calls GET /api/v1/samplers/<id>.
+ALLOWED_TUFT_GET_PREFIXES = ("/api/v1/samplers/",)
+
+
+def tuft_path_allowed(method: str, path: str) -> bool:
+    return path in ALLOWED_TUFT_PATHS or (method == "GET" and path.startswith(ALLOWED_TUFT_GET_PREFIXES))
+
+
 _HOP_BY_HOP = frozenset(
     {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding", "host", "x-api-key"}
 )
@@ -239,7 +247,7 @@ def tuft_proxy_handler(
         def _proxy(self) -> None:
             path = urlsplit(self.path).path
             body = self._body()
-            if path not in ALLOWED_TUFT_PATHS:
+            if not tuft_path_allowed(self.command, path):
                 self._send(403, {"error": "forbidden", "message": f"{path} is not available in this episode"})
                 return
             request = _json_object(body)

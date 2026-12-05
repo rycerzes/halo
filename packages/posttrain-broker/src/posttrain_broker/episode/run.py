@@ -90,14 +90,16 @@ def token_usage(agent) -> dict:
     return totals
 
 
-# Baseline with no agent: run the provided starter blindly (30 steps at its default learning rate, in two commands so
-# each stays under the command timeout) and submit what it produces. It shows how much of an agent's gain needs an
-# agent at all.
+# Baseline with no agent: run the provided starter blindly (30 steps at its default learning rate, in three commands
+# of 10 steps so each stays under the command timeout even on a busy server; 15 steps passed 600 s with 5 episodes per
+# A100) and submit what it produces. It shows how much of an agent's gain needs an agent at all.
 STARTER_COMMANDS = (
-    "python3 starter_rl.py --steps 15 2>&1 | tee run1.log | tail -3",
-    "python3 starter_rl.py --steps 15 --resume $(grep -o 'state=tinker://[^ ]*' run1.log | cut -d= -f2-) 2>&1"
+    "python3 starter_rl.py --steps 10 2>&1 | tee run1.log | tail -3",
+    "python3 starter_rl.py --steps 10 --resume $(grep -o 'state=tinker://[^ ]*' run1.log | cut -d= -f2-) 2>&1"
     " | tee run2.log | tail -3",
-    "submit $(grep -o 'sampler=tinker://[^ ]*' run2.log | cut -d= -f2-)",
+    "python3 starter_rl.py --steps 10 --resume $(grep -o 'state=tinker://[^ ]*' run2.log | cut -d= -f2-) 2>&1"
+    " | tee run3.log | tail -3",
+    "submit $(grep -o 'sampler=tinker://[^ ]*' run3.log | cut -d= -f2-)",
     "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT",
 )
 SCRIPTED = {"scripted": SMOKE_COMMANDS, "scripted-starter": STARTER_COMMANDS}
