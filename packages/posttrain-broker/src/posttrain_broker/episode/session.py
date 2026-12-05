@@ -131,7 +131,7 @@ class EpisodeSession:
         self.scorer = Scorer(service, task, self.spec, hidden_tiers, config.hidden_items, config.max_tokens)
         self.workspace = build(self.root / "workspace", self.spec, task, config.budget)
         socket_dir = self.root / "sockets"
-        self.state = BrokerState(meter=Meter(config.budget), dev_eval=self.scorer.dev)
+        self.state = BrokerState(meter=Meter(config.budget), dev_eval=self.scorer.dev, base_model=config.base_model)
         self._servers = Servers(socket_dir, infra.tuft_url, infra.tuft_api_key, self.state)
         self._host_bridge = None
         if infra.sandbox == "local":

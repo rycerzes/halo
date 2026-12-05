@@ -90,7 +90,7 @@ def main() -> None:
     fake = httpx.Client(
         transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"path": r.url.path})), base_url="http://tuft"
     )
-    state = BrokerState(meter=Meter(Budget()), dev_eval=lambda path: {"accuracy": 0.0})
+    state = BrokerState(meter=Meter(Budget()), dev_eval=lambda path: {"accuracy": 0.0}, base_model=spec.base_model)
     servers = Servers(root / "s", "http://tuft", "tml-real", state, client=fake)
     env = SandboxEnvironment(
         workspace=workspace, socket_dir=root / "s", python=args.sandbox_python, base_model=spec.base_model, timeout=60

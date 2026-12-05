@@ -7,6 +7,7 @@ optimizer steps, sampled sequences and new training runs against the episode bud
 process.
 """
 
+import contextlib
 import json
 import socketserver
 import threading
@@ -94,16 +95,94 @@ class Meter:
         return {"used": used, "remaining": remaining}
 
 
-def _metered(path: str, body: bytes) -> tuple[str, int] | None:
+def _json_object(body: bytes) -> dict:
+    try:
+        value = json.loads(body or b"{}")
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _metered(path: str, request: dict) -> tuple[str, int] | None:
     if path == "/api/v1/optim_step":
         return "optim_steps", 1
     if path == "/api/v1/create_model":
         return "training_runs", 1
+    if path == "/api/v1/load_weights" and request.get("session_id") is not None:
+        return "training_runs", 1  # create-via-load: a new training run without create_model
     if path == "/api/v1/asample":
         try:
-            return "sampled_sequences", max(1, int(json.loads(body or b"{}").get("num_samples", 1)))
-        except (ValueError, TypeError, AttributeError):
+            return "sampled_sequences", max(1, int(request.get("num_samples", 1)))
+        except (ValueError, TypeError):
             return "sampled_sequences", 1
+    return None
+
+
+class OwnedModels:
+    """The training runs this episode created, learned from the model ids TuFT returns to it.
+
+    Several episodes share one TuFT server, so a model id or `tinker://<model_id>/...` path from elsewhere (another
+    episode's checkpoint, a guessed id) must not be trained, loaded, sampled, evaluated or submitted here.
+    """
+
+    def __init__(self) -> None:
+        self._ids: set[str] = set()
+        self._lock = threading.Lock()
+
+    def add(self, model_id: str) -> None:
+        with self._lock:
+            self._ids.add(model_id)
+
+    def record(self, path: str, request: dict, status: int, response: bytes) -> None:
+        """Note the run ids a successful response creates: a `model_id` anywhere in its JSON (create_model's result
+        comes back through retrieve_future), or the id a create-via-load names, which the tinker client derives
+        as `<session_id>:train:<model_seq_id>` and no response repeats."""
+        if not 200 <= status < 300:
+            return
+        if path == "/api/v1/load_weights" and request.get("session_id") is not None:
+            self.add(f"{request['session_id']}:train:{request.get('model_seq_id')}")
+
+        def walk(value) -> None:
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if key == "model_id" and isinstance(item, str) and item:
+                        self.add(item)
+                    else:
+                        walk(item)
+            elif isinstance(value, list):
+                for item in value:
+                    walk(item)
+
+        with contextlib.suppress(ValueError):
+            walk(json.loads(response))
+
+    def owns_id(self, model_id: str) -> bool:
+        with self._lock:
+            return model_id in self._ids
+
+    def owns_path(self, path: str) -> bool:
+        if not path.startswith("tinker://"):
+            return False
+        return self.owns_id(path.removeprefix("tinker://").split("/", 1)[0])
+
+
+def tuft_refusal(path: str, request: dict, base_model: str, owned: OwnedModels) -> str | None:
+    """Why a TuFT request must not pass, or None. Only the episode's base model and its own runs are usable."""
+    model_id = request.get("model_id")
+    if model_id is not None and not owned.owns_id(str(model_id)):
+        return f"model {model_id} was not created in this episode"
+    requested_base = request.get("base_model")
+    if path in ("/api/v1/create_model", "/api/v1/create_sampling_session", "/api/v1/load_weights") and (
+        requested_base is not None and requested_base != base_model
+    ):
+        return f"this episode trains {base_model} only, not {requested_base}"
+    if path == "/api/v1/create_model" and requested_base is None:
+        return f"create_model must name the base model {base_model}"
+    if path in ("/api/v1/load_weights", "/api/v1/create_sampling_session"):
+        for field_name in ("path", "model_path"):
+            weights = request.get(field_name)
+            if weights is not None and not owned.owns_path(str(weights)):
+                return f"{weights} is not a checkpoint of this episode"
     return None
 
 
@@ -136,7 +215,12 @@ class _JSONHandler(BaseHTTPRequestHandler):
 
 
 def tuft_proxy_handler(
-    tuft_url: str, api_key: str, meter: Meter, client: httpx.Client | None = None
+    tuft_url: str,
+    api_key: str,
+    meter: Meter,
+    base_model: str,
+    owned: OwnedModels,
+    client: httpx.Client | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     client = client or httpx.Client(base_url=tuft_url, timeout=httpx.Timeout(600.0, connect=30.0))
 
@@ -147,7 +231,12 @@ def tuft_proxy_handler(
             if path not in ALLOWED_TUFT_PATHS:
                 self._send(403, {"error": "forbidden", "message": f"{path} is not available in this episode"})
                 return
-            charge = _metered(path, body)
+            request = _json_object(body)
+            refusal = tuft_refusal(path, request, base_model, owned)
+            if refusal is not None:
+                self._send(403, {"error": "forbidden", "message": refusal})
+                return
+            charge = _metered(path, request)
             if charge is not None and not meter.charge(*charge):
                 self._send(
                     429,
@@ -162,6 +251,7 @@ def tuft_proxy_handler(
             except httpx.HTTPError as error:
                 self._send(502, {"error": "upstream", "message": str(error)})
                 return
+            owned.record(path, request, response.status_code, response.content)
             passed = {k: v for k, v in response.headers.items() if k.lower() not in _HOP_BY_HOP}
             self._send(response.status_code, response.content, passed)
 
@@ -179,10 +269,13 @@ class Submission:
 
 @dataclass
 class BrokerState:
-    """What the broker API needs from the episode: the meter and how to score a sampler on dev."""
+    """What the broker API needs from the episode: the meter, how to score a sampler on dev, the base model the
+    episode trains and the runs it has created."""
 
     meter: Meter
     dev_eval: Callable[[str], dict]
+    base_model: str
+    owned: OwnedModels = field(default_factory=OwnedModels)
     submissions: list[Submission] = field(default_factory=list)
 
 
@@ -204,6 +297,11 @@ def broker_handler(state: BrokerState) -> type[BaseHTTPRequestHandler]:
             sampler_path = str(request.get("sampler_path", ""))
             if path in ("/dev_eval", "/submit") and not sampler_path.startswith("tinker://"):
                 self._send(400, {"error": "invalid_argument", "message": "sampler_path must be a tinker:// path"})
+                return
+            if path in ("/dev_eval", "/submit") and not state.owned.owns_path(sampler_path):
+                self._send(
+                    403, {"error": "forbidden", "message": f"{sampler_path} is not a checkpoint of this episode"}
+                )
                 return
             if path == "/dev_eval":
                 if not state.meter.charge("dev_evals"):
@@ -239,7 +337,10 @@ class Servers:
         for path in (self.tuft_socket, self.broker_socket):
             path.unlink(missing_ok=True)
         self._servers = [
-            UnixHTTPServer(str(self.tuft_socket), tuft_proxy_handler(tuft_url, api_key, state.meter, client)),
+            UnixHTTPServer(
+                str(self.tuft_socket),
+                tuft_proxy_handler(tuft_url, api_key, state.meter, state.base_model, state.owned, client),
+            ),
             UnixHTTPServer(str(self.broker_socket), broker_handler(state)),
         ]
         for path in (self.tuft_socket, self.broker_socket):

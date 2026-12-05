@@ -44,6 +44,8 @@ def episode(short_dir):
 
     def fake_tuft(request: httpx.Request) -> httpx.Response:
         seen.append(request)
+        if request.url.path == "/api/v1/retrieve_future":  # how TuFT hands back a new run's id
+            return httpx.Response(200, json={"model_id": "own-run", "type": "create_model"})
         return httpx.Response(200, json={"path": request.url.path})
 
     evaluated = []
@@ -52,7 +54,11 @@ def episode(short_dir):
         evaluated.append(path)
         return {"split": "dev", "items": 10, "accuracy": 0.5, "partial": 0.6, "format_rate": 1.0}
 
-    state = BrokerState(meter=Meter(Budget(optim_steps=2, sampled_sequences=10, dev_evals=1)), dev_eval=dev_eval)
+    state = BrokerState(
+        meter=Meter(Budget(optim_steps=2, sampled_sequences=10, dev_evals=1, training_runs=2)),
+        dev_eval=dev_eval,
+        base_model="Qwen/Qwen3-0.6B",
+    )
     client = httpx.Client(transport=httpx.MockTransport(fake_tuft), base_url="http://tuft")
     servers = Servers(short_dir / "s", "http://tuft", "tml-real", state, client=client)
     yield servers, state, seen, evaluated
@@ -89,22 +95,103 @@ def test_proxy_charges_steps_and_samples_against_the_budget(episode):
     assert state.meter.usage.sampled_sequences == 6
 
 
+def _create_own_run(servers) -> None:
+    with _uds_client(servers.tuft_socket) as client:
+        assert client.post("/api/v1/create_model", json={"base_model": "Qwen/Qwen3-0.6B"}).status_code == 200
+        assert client.post("/api/v1/retrieve_future", json={"request_id": "r1"}).status_code == 200
+
+
 def test_broker_dev_eval_is_quota_limited_and_submit_keeps_the_last(episode):
     servers, state, _, evaluated = episode
+    _create_own_run(servers)
     with _uds_client(servers.broker_socket) as client:
         bad = client.post("/dev_eval", json={"sampler_path": "/etc/passwd"})
-        first = client.post("/dev_eval", json={"sampler_path": "tinker://run/sampler/1"})
-        second = client.post("/dev_eval", json={"sampler_path": "tinker://run/sampler/1"})
-        client.post("/submit", json={"sampler_path": "tinker://run/sampler/1", "report": "r1"})
-        client.post("/submit", json={"sampler_path": "tinker://run/sampler/2", "report": "r2"})
+        first = client.post("/dev_eval", json={"sampler_path": "tinker://own-run/sampler_weights/1"})
+        second = client.post("/dev_eval", json={"sampler_path": "tinker://own-run/sampler_weights/1"})
+        client.post("/submit", json={"sampler_path": "tinker://own-run/sampler_weights/1", "report": "r1"})
+        client.post("/submit", json={"sampler_path": "tinker://own-run/sampler_weights/2", "report": "r2"})
         status = client.get("/status").json()
     assert bad.status_code == 400
     assert first.json()["accuracy"] == 0.5
     assert first.json()["remaining"]["dev_evals"] == 0
     assert second.status_code == 429
-    assert evaluated == ["tinker://run/sampler/1"]
-    assert [s.sampler_path for s in state.submissions][-1] == "tinker://run/sampler/2"
+    assert evaluated == ["tinker://own-run/sampler_weights/1"]
+    assert [s.sampler_path for s in state.submissions][-1] == "tinker://own-run/sampler_weights/2"
     assert status["used"]["dev_evals"] == 1
+
+
+def test_broker_refuses_checkpoints_of_other_runs(episode):
+    servers, state, _, evaluated = episode
+    _create_own_run(servers)
+    foreign = "tinker://other-episode/sampler_weights/best"
+    with _uds_client(servers.broker_socket) as client:
+        evaluated_foreign = client.post("/dev_eval", json={"sampler_path": foreign})
+        submitted_foreign = client.post("/submit", json={"sampler_path": foreign, "report": "x"})
+    assert evaluated_foreign.status_code == 403 and submitted_foreign.status_code == 403
+    assert evaluated == [] and state.submissions == []
+    assert state.meter.usage.dev_evals == 0
+
+
+def test_proxy_allows_only_the_episode_base_model(episode):
+    servers, state, seen, _ = episode
+    with _uds_client(servers.tuft_socket) as client:
+        other = client.post("/api/v1/create_model", json={"base_model": "Qwen/Qwen3-1.7B"})
+        unnamed = client.post("/api/v1/create_model", json={})
+        sample_other = client.post("/api/v1/create_sampling_session", json={"base_model": "Qwen/Qwen3-1.7B"})
+        sample_base = client.post("/api/v1/create_sampling_session", json={"base_model": "Qwen/Qwen3-0.6B"})
+    assert [other.status_code, unnamed.status_code, sample_other.status_code] == [403, 403, 403]
+    assert sample_base.status_code == 200
+    assert "Qwen/Qwen3-1.7B" in other.json()["message"]
+    assert state.meter.usage.training_runs == 0
+    assert [r.url.path for r in seen] == ["/api/v1/create_sampling_session"]
+
+
+def test_proxy_refuses_runs_and_checkpoints_this_episode_did_not_create(episode):
+    servers, state, _, _ = episode
+    _create_own_run(servers)
+    with _uds_client(servers.tuft_socket) as client:
+        codes = {
+            "train foreign": client.post("/api/v1/forward_backward", json={"model_id": "other-episode"}),
+            "train own": client.post("/api/v1/forward_backward", json={"model_id": "own-run"}),
+            "load foreign": client.post(
+                "/api/v1/load_weights", json={"model_id": "own-run", "path": "tinker://other/weights/a"}
+            ),
+            "load own": client.post(
+                "/api/v1/load_weights", json={"model_id": "own-run", "path": "tinker://own-run/weights/a"}
+            ),
+            "sample foreign": client.post(
+                "/api/v1/create_sampling_session", json={"model_path": "tinker://other/sampler_weights/a"}
+            ),
+            "sample own": client.post(
+                "/api/v1/create_sampling_session", json={"model_path": "tinker://own-run/sampler_weights/a"}
+            ),
+        }
+    assert {name: r.status_code for name, r in codes.items()} == {
+        "train foreign": 403,
+        "train own": 200,
+        "load foreign": 403,
+        "load own": 200,
+        "sample foreign": 403,
+        "sample own": 200,
+    }
+    assert state.meter.usage.training_runs == 1
+
+
+def test_create_via_load_counts_as_a_training_run(episode):
+    servers, state, _, _ = episode
+    _create_own_run(servers)
+    with _uds_client(servers.tuft_socket) as client:
+        loads = [
+            client.post(
+                "/api/v1/load_weights",
+                json={"session_id": "s", "model_seq_id": i, "path": "tinker://own-run/weights/a", "optimizer": False},
+            ).status_code
+            for i in range(2)
+        ]
+    assert loads == [200, 429]  # create_model took one of the two runs
+    assert state.meter.usage.training_runs == 2
+    assert state.owned.owns_path("tinker://s:train:0/sampler_weights/x")  # the id the tinker client derives
+    assert not state.owned.owns_path("tinker://s:train:1/sampler_weights/x")  # refused, so never created
 
 
 def test_host_bridge_reaches_the_broker_over_tcp(episode):
