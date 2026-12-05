@@ -1,0 +1,6 @@
+# The agent sandbox's Python: what the workspace scripts import. Never add the task libraries
+# (reasoning-gym, reasoning-core, posttrain-broker): they would let the agent generate hidden items.
+tinker>=0.25,<0.26
+numpy
+transformers
+jinja2
