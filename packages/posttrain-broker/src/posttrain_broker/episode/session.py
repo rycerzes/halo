@@ -23,6 +23,18 @@ from posttrain_broker.tasks import SCREENABLE, TaskBase, kind_shifted
 
 SUBMIT_MARKER = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
 CONTROL_MAX_TOKENS = 512  # the control set is scored at the default length whatever the episode's cap
+# Retention penalty: the control-set loss beyond the tolerance, capped. 0.07 is about 1.5 standard errors of one
+# accuracy on 100 items at 0.71, so noise alone rarely costs anything; the 0.25 cap keeps a collapsed run from
+# outweighing the uplift scale (typically 0-0.3). Comparable benchmarks floor or report retention separately; none
+# subtracts it uncapped (notes model-switch-2026-12-05/05-reward-design-research.md).
+CONTROL_TOLERANCE = 0.07
+CONTROL_CAP = 0.25
+
+
+def retention_penalty(
+    base: float, final: float, tolerance: float = CONTROL_TOLERANCE, cap: float = CONTROL_CAP
+) -> float:
+    return min(cap, max(0.0, base - final - tolerance))
 
 
 class Scorer:
@@ -123,7 +135,8 @@ class SessionConfig:
     lose; rg_arithmetic_control scored 0.04 with 6% formatted answers and could never show a loss."""
     control_items: int = 100
     """Unrelated items scored before and after; 0 turns the retention penalty off."""
-    control_tolerance: float = 0.02
+    control_tolerance: float = CONTROL_TOLERANCE
+    control_cap: float = CONTROL_CAP
     command_timeout: int = 600
     budget: Budget = field(default_factory=Budget)
 
@@ -163,6 +176,7 @@ class EpisodeSession:
             max_tokens=config.max_tokens,
             control_items=config.control_items,
             control_tolerance=config.control_tolerance,
+            control_cap=config.control_cap,
         )
         service = tinker.ServiceClient(base_url=infra.tuft_url, api_key=infra.tuft_api_key)
         hidden_tiers = config.hidden_tiers or (config.tier,)
@@ -236,8 +250,12 @@ class EpisodeSession:
             control = SCREENABLE[self.config.control_task]
             control_base = self.scorer.control(None, control, self.config.control_items)
             control_final = self.scorer.control(submitted, control, self.config.control_items)
-            drop = control_base["accuracy"] - control_final["accuracy"]
-            penalty = max(0.0, drop - self.config.control_tolerance)
+            penalty = retention_penalty(
+                control_base["accuracy"],
+                control_final["accuracy"],
+                self.config.control_tolerance,
+                self.config.control_cap,
+            )
         self.result = {
             "task": self.config.task,
             "tier": self.config.tier,

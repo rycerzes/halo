@@ -14,6 +14,8 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
+from posttrain_broker.episode.session import retention_penalty
+
 # Nebius Token Factory list prices, USD per token (prompt, cached prompt, completion), read 2026-12-05.
 PRICES = {
     "thinkingmachines/Inkling-2-Small": (0.30e-6, 0.06e-6, 1.00e-6),
@@ -84,7 +86,7 @@ def load(root: Path) -> list[dict]:
                 "failure": failure.get("error"),
                 "submitted": final is not None,
                 "uplift": result["uplift"] if scored else None,
-                "reward": result.get("reward", result["uplift"]) if scored else None,
+                "reward": rescored_reward(result) if scored else None,
                 "normalized": normalized_gain(base, final) if scored else None,
                 "base": base,
                 "final": final,
@@ -94,6 +96,34 @@ def load(root: Path) -> list[dict]:
             }
         )
     return rows
+
+
+def rescored_reward(result: dict) -> float:
+    """The reward under the current retention rule, recomputed from the recorded control scores, so episodes run under
+    an earlier rule stay comparable."""
+    base, final = result.get("control_base"), result.get("control_final")
+    if not base or not final:
+        return result["uplift"]
+    return result["uplift"] - retention_penalty(base["accuracy"], final["accuracy"])
+
+
+def relative_scores(rows: list[dict], zero_arm: str, one_arm: str, metric: str = "reward") -> dict[str, dict]:
+    """Per setting: each arm's mean on a scale where `zero_arm` (the no-agent starter) is 0 and `one_arm` (the
+    teacher) is 1, as RE-Bench scores starting and reference solutions. None where the two anchors are equal."""
+    means: dict[tuple[str, str], list[float]] = defaultdict(list)
+    for row in rows:
+        if not row["rerun"] and row[metric] is not None:
+            means[(row["setting"], row["arm"])].append(row[metric])
+    out: dict[str, dict] = {}
+    for setting in sorted({s for s, _ in means}):
+        zero, one = means.get((setting, zero_arm)), means.get((setting, one_arm))
+        if not zero or not one or statistics.fmean(one) == statistics.fmean(zero):
+            continue
+        low, high = statistics.fmean(zero), statistics.fmean(one)
+        out[setting] = {
+            arm: (statistics.fmean(v) - low) / (high - low) for (s, arm), v in sorted(means.items()) if s == setting
+        }
+    return out
 
 
 def _mean(values: list[float]) -> float | None:
@@ -177,11 +207,15 @@ def main() -> None:
     parser.add_argument("--phase", default=None)
     parser.add_argument("--compare", nargs=2, metavar=("ARM_A", "ARM_B"), help="paired ARM_B − ARM_A with a 95%% CI")
     parser.add_argument("--metric", default="reward", choices=("reward", "uplift", "normalized"))
+    parser.add_argument(
+        "--relative", nargs=2, metavar=("ZERO_ARM", "ONE_ARM"), help="per-setting score with ZERO_ARM=0, ONE_ARM=1"
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     rows = [r for r in load(args.root) if args.phase in (None, r["phase"])]
     summary = summarize(rows)
     comparison = compare(rows, *args.compare, metric=args.metric) if args.compare else None
+    relative = relative_scores(rows, *args.relative, metric=args.metric) if args.relative else None
     total = sum(r["cost"] for r in rows if r["cost"] is not None)
     unpriced = sum(1 for r in rows if r["cost"] is None)
     rerun = [r["id"] for r in rows if r["rerun"]]
@@ -192,6 +226,7 @@ def main() -> None:
                     "episodes": rows,
                     "summary": summary,
                     "comparison": comparison,
+                    "relative": relative,
                     "rerun": rerun,
                     "total_cost": total,
                     "unpriced": unpriced,
@@ -214,6 +249,8 @@ def main() -> None:
             f"{_fmt(comparison['mean_diff'], '+.3f')} over {comparison['pairs']} pairs, 95% CI "
             + ("-" if ci is None else f"[{ci[0]:+.3f}, {ci[1]:+.3f}]")
         )
+    for setting, arms in (relative or {}).items():
+        print(f"relative {setting:12} " + " ".join(f"{a} {v:+.2f}" for a, v in arms.items()))  # noqa: T201
     if rerun:
         print(f"rerun ({len(rerun)}): {' '.join(rerun)}")  # noqa: T201
     print(f"total cost ${total:.2f} ({unpriced} episodes unpriced)")  # noqa: T201

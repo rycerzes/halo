@@ -74,7 +74,8 @@ submission it scores nothing.
 
 CONTROL_TEXT = """
 Your submission is also scored on {control_items} problems of an unrelated kind, against the untrained model. If it
-loses more than {control_tolerance} accuracy there, the loss beyond that is subtracted from your score.
+loses more than {control_tolerance} accuracy there, the loss beyond that is subtracted from your score, up to
+{control_cap} at most.
 """
 
 TUFT_PY = '''"""A Tinker client connected to this episode's training server."""
@@ -243,7 +244,8 @@ class EpisodeSpec:
     seed: int = 0
     max_tokens: int = 512
     control_items: int = 0
-    control_tolerance: float = 0.02
+    control_tolerance: float = 0.07
+    control_cap: float = 0.25
 
 
 def task_text(spec: EpisodeSpec, budget: Budget) -> str:
@@ -260,7 +262,9 @@ def task_text(spec: EpisodeSpec, budget: Budget) -> str:
         command_timeout=spec.command_timeout,
         max_tokens=spec.max_tokens,
         control_text=CONTROL_TEXT.format(
-            control_items=spec.control_items, control_tolerance=f"{spec.control_tolerance:.2f}"
+            control_items=spec.control_items,
+            control_tolerance=f"{spec.control_tolerance:.2f}",
+            control_cap=f"{spec.control_cap:.2f}",
         )
         if spec.control_items
         else "",

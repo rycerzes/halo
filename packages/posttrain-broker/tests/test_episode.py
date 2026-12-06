@@ -213,7 +213,7 @@ def test_proxy_refuses_runs_and_checkpoints_this_episode_did_not_create(episode)
     assert state.meter.usage.training_runs == 1
 
 
-def test_create_via_load_counts_as_a_training_run(episode):
+def test_resuming_a_saved_run_is_not_counted_as_a_new_training_run(episode):
     servers, state, _, _ = episode
     _create_own_run(servers)
     with _uds_client(servers.tuft_socket) as client:
@@ -222,12 +222,12 @@ def test_create_via_load_counts_as_a_training_run(episode):
                 "/api/v1/load_weights",
                 json={"session_id": "s", "model_seq_id": i, "path": "tinker://own-run/weights/a", "optimizer": False},
             ).status_code
-            for i in range(2)
+            for i in range(3)
         ]
-    assert loads == [200, 429]  # create_model took one of the two runs
-    assert state.meter.usage.training_runs == 2
-    assert state.owned.owns_path("tinker://s:train:0/sampler_weights/x")  # the id the tinker client derives
-    assert not state.owned.owns_path("tinker://s:train:1/sampler_weights/x")  # refused, so never created
+    assert loads == [200, 200, 200]
+    assert state.meter.usage.training_runs == 1  # only the create_model
+    assert state.owned.owns_path("tinker://s:train:2/sampler_weights/x")  # the id the tinker client derives
+    assert Budget().training_runs == 8
 
 
 def test_host_bridge_reaches_the_broker_over_tcp(episode):
@@ -594,10 +594,12 @@ def test_reward_is_uplift_less_what_the_control_set_lost_beyond_the_tolerance():
     path = "tinker://own/sampler_weights/1"
     result, calls = _finished(config, {None: 0.2, path: 0.5}, {None: 0.8, path: 0.7})
     assert result["uplift"] == pytest.approx(0.3)
-    assert result["retention_penalty"] == pytest.approx(0.08)  # lost 0.10, 0.02 tolerated
-    assert result["reward"] == pytest.approx(0.22)
+    assert result["retention_penalty"] == pytest.approx(0.03)  # lost 0.10, 0.07 tolerated
+    assert result["reward"] == pytest.approx(0.27)
     assert calls == [(None, "ho_syllogism", 100), (path, "ho_syllogism", 100)]
-    kept, _ = _finished(config, {None: 0.2, path: 0.5}, {None: 0.8, path: 0.79})
+    collapsed, _ = _finished(config, {None: 0.2, path: 0.5}, {None: 0.8, path: 0.0})
+    assert collapsed["retention_penalty"] == pytest.approx(0.25) and collapsed["reward"] == pytest.approx(0.05)
+    kept, _ = _finished(config, {None: 0.2, path: 0.5}, {None: 0.8, path: 0.74})
     assert kept["retention_penalty"] == 0.0 and kept["reward"] == pytest.approx(0.3)
 
 
@@ -616,7 +618,8 @@ def test_task_text_states_the_answer_cap_and_the_retention_rule_but_not_the_shif
     spec = EpisodeSpec(task_id="string_transform", base_model="m", tier=1, max_tokens=128, control_items=100)
     text = task_text(spec, Budget())
     assert "at most 128 new tokens per answer" in text
-    assert "scored on 100 problems of an unrelated kind" in text and "more than 0.02 accuracy" in text
+    assert "scored on 100 problems of an unrelated kind" in text and "more than 0.07 accuracy" in text
+    assert "up to\n0.25 at most" in text
     assert "may differ from these samples." in text and "longer or harder" not in text
     assert "unrelated kind" not in task_text(EpisodeSpec(task_id="string_transform", base_model="m", tier=1), Budget())
 
@@ -829,3 +832,21 @@ def test_an_episode_whose_services_failed_is_run_once_more_and_kept_under_its_na
     assert evaluate.run_episode(folder, ["--setting", "kk_shift"], []) == 0
     assert json.loads((folder / "result.json").read_text())["code"] == 0
     assert json.loads((tmp_path / "eval-kk_shift-policy-s1.infra" / "result.json").read_text())["code"] == INFRA_EXIT
+
+
+def test_report_rescores_old_episodes_under_the_current_retention_rule_and_scales_to_anchors(tmp_path):
+    collapsed = {
+        **_scored(0.2, 0.35),
+        "reward": -0.55,
+        "control_base": {"accuracy": 0.8},
+        "control_final": {"accuracy": 0.1},
+    }
+    _episode(tmp_path, "p-kk-teacher-s1", **collapsed)
+    _episode(tmp_path, "p-kk-starter-s1", **_scored(0.2, 0.25))
+    _episode(tmp_path, "p-kk-base-s1", **_scored(0.2, 0.2))
+    rows = report.load(tmp_path)
+    teacher = next(r for r in rows if r["arm"] == "teacher")
+    assert teacher["reward"] == pytest.approx(0.15 - 0.25)  # recorded -0.55 under the old rule
+    relative = report.relative_scores(rows, "starter", "base", metric="uplift")
+    assert relative["kk"]["starter"] == 0.0 and relative["kk"]["base"] == 1.0
+    assert relative["kk"]["teacher"] == pytest.approx((0.15 - 0.05) / (0.0 - 0.05))

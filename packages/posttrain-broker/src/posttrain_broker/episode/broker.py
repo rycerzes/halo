@@ -63,7 +63,9 @@ class Budget:
 
     optim_steps: int = 60
     sampled_sequences: int = 20000
-    training_runs: int = 4
+    training_runs: int = 8
+    """New runs (`create_model`) only, a guard against abuse; resuming a saved run is not counted. The clock and the
+    step and sample meters are the real budget, as in time-budgeted benchmarks."""
     dev_evals: int = 8
     wall_seconds: int = 1800
 
@@ -116,8 +118,6 @@ def _metered(path: str, request: dict) -> tuple[str, int] | None:
         return "optim_steps", 1
     if path == "/api/v1/create_model":
         return "training_runs", 1
-    if path == "/api/v1/load_weights" and request.get("session_id") is not None:
-        return "training_runs", 1  # create-via-load: a new training run without create_model
     if path == "/api/v1/asample":
         try:
             return "sampled_sequences", max(1, int(request.get("num_samples", 1)))
