@@ -24,10 +24,12 @@ import openai
 import tinker
 import yaml
 from minisweagent.agents.default import DefaultAgent
+from minisweagent.exceptions import FormatError
 from minisweagent.models import get_model
 from minisweagent.models.litellm_model import LitellmModel
 from minisweagent.models.litellm_textbased_model import LitellmTextbasedModel, LitellmTextbasedModelConfig
 from minisweagent.models.test_models import DeterministicModel, make_output
+from minisweagent.models.utils.actions_text import parse_regex_actions
 
 from posttrain_broker.episode.broker import Budget
 from posttrain_broker.episode.history import visible_history
@@ -70,6 +72,24 @@ class KeyFromEnvTextModel(LitellmTextbasedModel):
 
     def query(self, messages, **kwargs):
         return super().query(visible_history(messages, self.config.history_chars), **kwargs)
+
+    def _parse_actions(self, response):
+        """mini-swe-agent's parse, plus one repair: a reply that finished normally with exactly one action block left
+        open at its end (the closing fence missing, as Kimi and DeepSeek sometimes write) is read as that block. A
+        reply cut off by the token limit is not repaired, since its command may be incomplete."""
+        try:
+            return super()._parse_actions(response)
+        except FormatError:
+            choice = response.choices[0]
+            content = choice.message.content or ""
+            opening = "```mswea_bash_command"
+            if choice.finish_reason == "stop" and content.count(opening) == 1 and content.count("```") == 1:
+                return parse_regex_actions(
+                    content.rstrip() + "\n```",
+                    action_regex=self.config.action_regex,
+                    format_error_template=self.config.format_error_template,
+                )
+            raise
 
     def _query(self, messages, **kwargs):
         return super()._query(messages, api_key=os.environ.get("AGENT_API_KEY", ""), **kwargs)

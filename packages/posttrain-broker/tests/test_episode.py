@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import httpx
 import openai
 import pytest
-from minisweagent.exceptions import Submitted
+from minisweagent.exceptions import FormatError, Submitted
 from minisweagent.models.litellm_textbased_model import LitellmTextbasedModel
 from posttrain_broker.episode import bridge as bridge_module
 from posttrain_broker.episode import evaluate, queue, report
@@ -897,3 +897,31 @@ def test_plain_baselines_create_a_run_and_submit_it(tmp_path):
         assert len(ran) == 3 and log in ran[0] and ran[1].startswith("submit") and log in ran[1]
     script = NAIVE_SFT.split("cat <<'EOF' > naive_sft.py\n", 1)[1].split("\nEOF\n", 1)[0]
     compile(script, "naive_sft.py", "exec")
+
+
+def test_a_finished_reply_with_its_closing_fence_missing_is_read_as_its_one_action(tmp_path):
+    class _Env:
+        def get_template_vars(self, **kwargs):
+            return kwargs
+
+        def serialize(self):
+            return {}
+
+    model = make_agent("openai/m", "http://x/v1", _Env(), tmp_path / "t.json", {}).model
+
+    def reply(content, finish="stop"):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason=finish)]
+        )
+
+    assert model._parse_actions(reply("THOUGHT: look.\n\n```mswea_bash_command\nls -la\n```")) == [
+        {"command": "ls -la"}
+    ]
+    assert model._parse_actions(reply("THOUGHT: look.\n\n```mswea_bash_command\nls -la")) == [{"command": "ls -la"}]
+    for bad in (
+        reply("THOUGHT: look.\n\n```mswea_bash_command\nls -la", finish="length"),  # cut off: may be partial
+        reply("THOUGHT: no action here."),
+        reply("```mswea_bash_command\nls\n```\n```mswea_bash_command\npwd\n```"),  # two actions
+    ):
+        with pytest.raises(FormatError):
+            model._parse_actions(bad)

@@ -3,6 +3,7 @@ import os
 import random
 import subprocess
 import sys
+from collections import Counter
 
 import pytest
 from posttrain_broker.tasks import SCREENABLE, TASKS, kind_shifted, split_of
@@ -193,3 +194,13 @@ def test_shifted_strings_use_other_letters_and_wording_that_samples_never_show()
     assert 0.3 < len(upper) / sum(i.meta["op"] != "count" for i in shifted) < 0.7
     assert 0.3 < len(reworded) / len(shifted) < 0.7
     assert not any(i.prompt.startswith(("Write '", "Arrange", "Count the")) for i in samples)
+
+
+def test_no_single_string_answer_is_a_winning_constant_guess():
+    for task in (TASKS["string_transform"], kind_shift_strings()):
+        items = [i for tier in (1, 2, 3) for i in task.items("hidden", seed=0, count=200, tier=tier)]
+        top, n = Counter(i.answer for i in items).most_common(1)[0]
+        assert n / len(items) < 0.1, (top, n / len(items))
+        counts = [i for i in items if i.meta["op"] == "count"]
+        assert len({i.answer for i in counts}) >= 5 and "0" in {i.answer for i in counts}
+        assert all(task.grade(i, f"<answer>{i.answer}</answer>").correct == 1.0 for i in items)

@@ -11,6 +11,7 @@ import string
 from posttrain_broker.tasks.contract import Grade, Item, TaskBase, find_answer
 
 LENGTHS = {1: (4, 6), 2: (7, 10), 3: (11, 16)}
+MAX_COUNT = {1: 3, 2: 4, 3: 5}  # count answers are drawn uniformly from 0..MAX_COUNT[tier]
 OPS = ("reverse", "sort", "count")
 
 _PROMPTS = {
@@ -54,11 +55,21 @@ class StringTransformTask(TaskBase):
         low, high = LENGTHS[tier]
         alphabet = string.ascii_uppercase if self.shifted and rng.random() < 0.5 else string.ascii_lowercase
         prompts = _SHIFTED_PROMPTS if self.shifted and rng.random() < 0.5 else _PROMPTS
-        while True:
-            s = "".join(rng.choices(alphabet, k=rng.randint(low, high)))
-            if _solve(op, s, "") != s:
-                break
-        c = rng.choice(s) if op == "count" else ""
+        length = rng.randint(low, high)
+        if op == "count":
+            # Draw the count first, so answers spread over 0..MAX_COUNT[tier]; picking a letter of a random string
+            # made "1" the answer 75% of the time, a constant guess that beat the base model.
+            c = rng.choice(alphabet)
+            k = rng.randint(0, MAX_COUNT[tier])
+            chars = [c] * k + rng.choices(alphabet.replace(c, ""), k=length - k)
+            rng.shuffle(chars)
+            s = "".join(chars)
+        else:
+            c = ""
+            while True:
+                s = "".join(rng.choices(alphabet, k=length))
+                if _solve(op, s, "") != s:
+                    break
         return Item(
             task_id=self.task_id,
             split="train",
