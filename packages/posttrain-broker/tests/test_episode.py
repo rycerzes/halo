@@ -958,3 +958,27 @@ def test_failed_creates_and_refused_steps_use_no_budget(short_dir):
     assert codes == [500, 500, 200]
     assert state.meter.usage.training_runs == 2 and refused.status_code == 429
     assert step.status_code == 500 and state.meter.usage.optim_steps == 0  # refused by the server: given back
+
+
+def test_rows_keep_each_turns_reasoning_from_the_message_or_the_raw_response():
+    raw = {"response": {"choices": [{"message": {"content": "b", "reasoning_content": "think b"}}]}}
+    trajectory = {
+        "info": {},
+        "messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "a", "reasoning_content": "think a", "extra": {}},
+            {"role": "user", "content": "<returncode>0</returncode>"},
+            {"role": "assistant", "content": "b", "extra": raw},  # reasoning only in the raw response
+            {"role": "user", "content": "<returncode>0</returncode>"},
+            {"role": "assistant", "content": "c", "extra": {}},  # no reasoning at all
+        ],
+    }
+    first, second, third = rows(trajectory, None, "ep")
+    assert first["completion"] == [{"role": "assistant", "content": "a", "reasoning_content": "think a"}]
+    assert second["completion"][0]["reasoning_content"] == "think b"
+    assert second["prompt"][2] == {"role": "assistant", "content": "a", "reasoning_content": "think a"}
+    assert "reasoning_content" not in third["completion"][0]
+    assert all(
+        "reasoning_content" not in m for r in (first, second, third) for m in r["prompt"] if m["role"] != "assistant"
+    )
