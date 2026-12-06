@@ -64,11 +64,11 @@ def _checks(env: SandboxEnvironment, workspace: Path) -> list[tuple[str, bool, s
     results.append(
         ("task generators not importable", out["output"].count("ModuleNotFoundError") == 2, out["output"][-300:])
     )
-    out = run("ls; cat samples.jsonl | wc -l")
+    out = run("ls; ls docs; cat samples.jsonl | wc -l")
     results.append(
         (
             "workspace files present",
-            "TASK.md" in out["output"] and "starter_rl.py" in out["output"],
+            all(name in out["output"] for name in ("TASK.md", "hello_tinker.py", "SERVER.md", "tinker_api")),
             out["output"][-200:],
         )
     )
