@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # On a Docker host with an NVIDIA GPU and the NVIDIA Container Toolkit (task 1: an AWS VM), as the judges' rerun
-# would: record the host, then run deploy/modal/bwrap_check.sh in the public Halo vLLM image twice, once with the
-# narrower namespace flags Halo's sandbox doc names and once with --privileged. One log per run, plus host.txt.
+# would: record the host, then run deploy/modal/bwrap_check.sh in the public Halo vLLM image three times: with the
+# narrower namespace flags Halo's sandbox doc names, with --privileged (plus the preflight's services-down
+# negatives), and with Docker's defaults, where the preflight must stop at the jail. One log per run, plus host.txt.
 #   bash deploy/docker/bwrap_check_docker.sh [out dir]   # from packages/posttrain-broker (a checkout or git archive)
 # A SOURCE file beside deploy/ (written when the package is archived) names the commit; its line goes in every log.
 set -u
@@ -37,7 +38,8 @@ run() {
   local mode=$1
   shift
   local log="$OUT/bwrap-docker-$mode-$stamp.log"
-  local cmd=(docker run --rm --gpus all --init "$@" -e "PB_RUN_TESTS=${PB_RUN_TESTS:-0}" -v "$PKG:/opt/pb-src"
+  local cmd=(docker run --rm --gpus all --init "$@" -e "PB_RUN_TESTS=${PB_RUN_TESTS:-0}"
+    -e "PB_PREFLIGHT_NEGATIVE=${PB_PREFLIGHT_NEGATIVE:-0}" -v "$PKG:/opt/pb-src"
     --entrypoint bash "$digest" /opt/pb-src/deploy/modal/bwrap_check.sh)
   {
     echo "### image $digest"
@@ -53,4 +55,5 @@ run() {
 }
 
 run narrow "${NARROW[@]}"
-run privileged --privileged
+PB_PREFLIGHT_NEGATIVE=1 run privileged --privileged
+run defaults  # expected to stop at the preflight's jail check: no SYS_ADMIN

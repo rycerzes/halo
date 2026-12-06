@@ -67,6 +67,16 @@ echo "preflight rc=$? $(( $(t) - s )) s"
 echo "--- proc mounts now"
 awk '$3=="proc" {print}' /proc/mounts
 
+if [ "${PB_PREFLIGHT_NEGATIVE:-0}" = 1 ]; then
+  section "preflight negatives: services down (each must stop with its own message)"
+  dead=http://127.0.0.1:9
+  /opt/pb-venv/bin/python -m posttrain_broker.episode.preflight --skip gpus proc sandbox hub \
+    --agent-model openai/lightning --agent-api-base "$dead/v1"
+  echo "vllm down rc=$?"
+  /opt/pb-venv/bin/python -m posttrain_broker.episode.preflight --skip gpus proc sandbox hub --tuft-url "$dead"
+  echo "tuft down rc=$?"
+fi
+
 section "minimal bwrap after the preflight"
 minimal_bwrap
 
