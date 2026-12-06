@@ -36,6 +36,7 @@ image = (
             "VLLM_SERVER_DEV_MODE": "0",
             "PB_RUN_TESTS": os.environ.get("PB_RUN_TESTS", "1"),
             "PB_COLD": os.environ.get("PB_COLD", "0"),
+            "PB_MODAL": "1",
             "PB_IMAGE_TAG": IMAGE.rsplit(":", 1)[1],
         }
     )
@@ -49,7 +50,7 @@ app = modal.App("pb-bwrap-check", image=image)
 cache = modal.Volume.from_name("pb-hf-cache", create_if_missing=True)
 
 
-@app.function(gpu=GPU, timeout=1200, volumes={"/cache": cache})
+@app.function(gpu=GPU, cpu=4, timeout=1800, volumes={"/cache": cache})
 def check() -> str:
     """Streams each line to the Modal logs as it comes, and returns the whole log."""
     proc = subprocess.Popen(
