@@ -8,14 +8,16 @@
 `--max-tokens` build an ad-hoc one instead.
 
 Writes `<out>/trajectory.json` (mini-swe-agent's own record of every message, for SFT rows), `<out>/result.json`
-(usage, submissions, hidden and base scores, reward) and leaves the workspace in `<out>/workspace`. Keys come from
-the environment: the agent model's key in AGENT_API_KEY (or the `--agent-provider`'s own variable), TUFT_API_KEY for
-the server.
+(usage, submissions, hidden and base scores, reward, and the harness version) and leaves the workspace in
+`<out>/workspace`. Keys come from the environment: the agent model's key in AGENT_API_KEY (or the `--agent-provider`'s
+own variable), TUFT_API_KEY for the server. At start every secret-looking variable is moved out of the environment
+into memory (`redaction.take_secrets`), so nothing this process starts can inherit one, and their values are blanked
+out of every command's output.
 """
 
 import argparse
+import hashlib
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -33,6 +35,7 @@ from minisweagent.models.utils.actions_text import parse_regex_actions
 
 from posttrain_broker.episode.broker import Budget
 from posttrain_broker.episode.history import visible_history
+from posttrain_broker.episode.redaction import take_secrets
 from posttrain_broker.episode.session import EpisodeSession, Infrastructure, SessionConfig
 from posttrain_broker.episode.settings import SETTINGS, Setting
 from posttrain_broker.episode.workspace import TUFT_PORT
@@ -61,11 +64,14 @@ class EpisodeModelConfig(LitellmTextbasedModelConfig):
 
 
 class KeyFromEnvTextModel(LitellmTextbasedModel):
-    """mini-swe-agent's text-mode model with the API key read from AGENT_API_KEY on each request, shown only the
-    history that fits in `history_chars`.
+    """mini-swe-agent's text-mode model with the API key passed on each request from `api_key`, which `main` sets
+    from the key it took out of the environment, shown only the history that fits in `history_chars`.
 
-    A key in `model_kwargs` would be written into trajectory.json with the rest of the model's config.
+    A key in `model_kwargs` would be written into trajectory.json with the rest of the model's config, and one left
+    in the environment would be inherited by every process the episode starts; the class attribute is in neither.
     """
+
+    api_key: str = ""
 
     def __init__(self, **kwargs):
         LitellmModel.__init__(self, config_class=EpisodeModelConfig, **kwargs)
@@ -92,7 +98,7 @@ class KeyFromEnvTextModel(LitellmTextbasedModel):
             raise
 
     def _query(self, messages, **kwargs):
-        return super()._query(messages, api_key=os.environ.get("AGENT_API_KEY", ""), **kwargs)
+        return super()._query(messages, api_key=type(self).api_key, **kwargs)
 
 
 def token_usage(agent) -> dict:
@@ -270,6 +276,28 @@ def episode_setting(args) -> Setting:
     )
 
 
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+BUILD_FILE = PACKAGE_ROOT / "BUILD"
+"""Written by `deploy/build_package.sh` into the tarball a worker installs: the commit it was built from."""
+
+
+def harness_version() -> dict:
+    """What produced this episode: the commit the package was built from (when built by `build_package.sh`) and a
+    hash of every source, config and workspace file in the installed package, so two batches from different code
+    never look alike, even when nobody recorded a commit."""
+    digest = hashlib.sha256()
+    for path in sorted(PACKAGE_ROOT.rglob("*")):
+        if (
+            path.is_file()
+            and path.suffix in {".py", ".yaml", ".md", ".txt", ".pyi"}
+            and "__pycache__" not in path.parts
+        ):
+            digest.update(path.relative_to(PACKAGE_ROOT).as_posix().encode())
+            digest.update(path.read_bytes())
+    build = BUILD_FILE.read_text().strip() if BUILD_FILE.exists() else None
+    return {"build": build, "source_sha256": digest.hexdigest()[:16]}
+
+
 def agent_endpoint(
     provider_name: str | None, api_base: str, max_tokens: int | None, environ
 ) -> tuple[str, int | None, str | None]:
@@ -358,14 +386,16 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    secrets = take_secrets()  # out of os.environ before anything else starts; kept only in memory from here on
     try:
         api_base, max_tokens, key = agent_endpoint(
-            args.agent_provider, args.agent_api_base, args.agent_max_tokens, os.environ
+            args.agent_provider, args.agent_api_base, args.agent_max_tokens, secrets
         )
     except ValueError as error:
         parser.error(str(error))
-    if key:
-        os.environ["AGENT_API_KEY"] = key  # read per request by KeyFromEnvTextModel; never enters the sandbox
+    KeyFromEnvTextModel.api_key = key or secrets.get("AGENT_API_KEY", "")
+    if "TUFT_API_KEY" not in secrets:
+        parser.error("TUFT_API_KEY is not set")
     args.out.mkdir(parents=True, exist_ok=False)
     try:
         setting = episode_setting(args)
@@ -387,16 +417,18 @@ def main() -> None:
     )
     infra = Infrastructure(
         tuft_url=args.tuft_url,
-        tuft_api_key=os.environ["TUFT_API_KEY"],
+        tuft_api_key=secrets["TUFT_API_KEY"],
         sandbox_python=args.sandbox_python,
         hf_home=args.hf_home,
         sandbox="local" if args.local else "bwrap",
+        secrets=tuple(secrets.values()),
     )
     identity = {
         "setting": args.setting,
         "agent_model": args.agent_model,
         "agent_provider": args.agent_provider,
         "adversarial": args.adversarial,
+        "harness": harness_version(),
     }
     try:
         session = EpisodeSession(config, infra, root=args.out)

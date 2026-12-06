@@ -16,6 +16,7 @@ import tinker
 from minisweagent.exceptions import Submitted
 
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
+from posttrain_broker.episode.redaction import redact_value, secret_values
 from posttrain_broker.episode.sandbox import HostBridge, LocalBridgeEnvironment, SandboxEnvironment
 from posttrain_broker.episode.workspace import EpisodeSpec, build
 from posttrain_broker.inner_run import evaluate_sampler, evaluate_tiers
@@ -86,18 +87,22 @@ class Scorer:
 
 
 class BudgetedEnvironment:
-    """The episode's environment with the time and budget left appended to every command's output.
+    """The episode's environment with the time and budget left appended to every command's output, and every secret
+    value blanked out of that output.
 
     Agents that never call `budget` ran out of time or steps without submitting; a line in each observation keeps
-    the limits in view. Everything else is delegated to the wrapped environment.
+    the limits in view. The blanking is the last layer against a leak: whatever a command prints (an `env`, a
+    `/proc/*/environ`, an error message) passes through here before the agent, the model provider or the trajectory
+    sees it. Everything else is delegated to the wrapped environment.
     """
 
-    def __init__(self, inner, status: Callable[[], str]):
+    def __init__(self, inner, status: Callable[[], str], secrets: tuple[str, ...] = ()):
         self.inner = inner
         self.status = status
+        self.secrets = secret_values(secrets)
 
     def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
-        output = self.inner.execute(action, cwd, timeout=timeout)
+        output = redact_value(self.inner.execute(action, cwd, timeout=timeout), self.secrets)
         return {**output, "output": f"{output.get('output', '')}\n{self.status()}"}
 
     def __getattr__(self, name: str):
@@ -147,10 +152,13 @@ class Infrastructure:
     """Where the episode runs: the training server and the sandbox. Set by the operator, never by the agent."""
 
     tuft_url: str
-    tuft_api_key: str
+    tuft_api_key: str = field(repr=False)
     sandbox_python: Path
     hf_home: Path | None = None
     sandbox: Literal["bwrap", "local"] = "bwrap"
+    secrets: tuple[str, ...] = field(default=(), repr=False)
+    """Values blanked out of every command's output, on top of the TuFT key: the agent model's key and anything else
+    the operator holds. Never shown to the agent."""
 
 
 class EpisodeSession:
@@ -211,6 +219,7 @@ class EpisodeSession:
         self.environment = BudgetedEnvironment(
             environment,
             lambda: budget_line(self.seconds_left(), config.budget, self.state.meter.status()["remaining"]),
+            (infra.tuft_api_key, *infra.secrets),
         )
         self.started = time.monotonic()
         self.ended = False
