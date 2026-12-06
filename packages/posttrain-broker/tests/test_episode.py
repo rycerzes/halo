@@ -926,3 +926,35 @@ def test_a_finished_reply_with_its_closing_fence_missing_is_read_as_its_one_acti
     ):
         with pytest.raises(FormatError):
             model._parse_actions(bad)
+
+
+def test_failed_creates_and_refused_steps_use_no_budget(short_dir):
+    """An out-of-memory server fails `create_model`; the SDK retries; only a run that exists is counted."""
+    creates = iter([500, 500, 200])
+    created = iter(["run-a", "run-b"])
+
+    def flaky_tuft(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/create_model":
+            return httpx.Response(next(creates), json={"request_id": "r"})
+        if request.url.path == "/api/v1/retrieve_future":
+            return httpx.Response(200, json={"model_id": next(created), "type": "create_model"})
+        if request.url.path == "/api/v1/optim_step":
+            return httpx.Response(500, json={"detail": "CUDA out of memory"})
+        return httpx.Response(200, json={})
+
+    state = BrokerState(meter=Meter(Budget(training_runs=2, optim_steps=5)), dev_eval=lambda p: {}, base_model="m")
+    client = httpx.Client(transport=httpx.MockTransport(flaky_tuft), base_url="http://tuft")
+    servers = Servers(short_dir / "s", "http://tuft", "tml-real", state, client=client)
+    try:
+        with _uds_client(servers.tuft_socket) as sandbox:
+            codes = [sandbox.post("/api/v1/create_model", json={"base_model": "m"}).status_code for _ in range(3)]
+            sandbox.post("/api/v1/retrieve_future", json={"request_id": "r"})
+            assert state.meter.usage.training_runs == 1  # two failed creates cost nothing
+            sandbox.post("/api/v1/retrieve_future", json={"request_id": "r"})  # a second run is created
+            refused = sandbox.post("/api/v1/create_model", json={"base_model": "m"})
+            step = sandbox.post("/api/v1/optim_step", json={"model_id": "run-a"})
+    finally:
+        servers.close()
+    assert codes == [500, 500, 200]
+    assert state.meter.usage.training_runs == 2 and refused.status_code == 429
+    assert step.status_code == 500 and state.meter.usage.optim_steps == 0  # refused by the server: given back

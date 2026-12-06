@@ -96,6 +96,15 @@ class Meter:
             setattr(self.usage, kind, used + amount)
             return True
 
+    def has_room(self, kind: str) -> bool:
+        with self._lock:
+            return getattr(self.usage, kind) < getattr(self.budget, kind)
+
+    def add(self, kind: str, amount: int) -> None:
+        """Count usage that already happened (positive) or give back a charge that bought nothing (negative)."""
+        with self._lock:
+            setattr(self.usage, kind, max(0, getattr(self.usage, kind) + amount))
+
     def status(self) -> dict:
         with self._lock:
             used = asdict(self.usage)
@@ -114,10 +123,11 @@ def _json_object(body: bytes) -> dict:
 
 
 def _metered(path: str, request: dict) -> tuple[str, int] | None:
+    """What a request costs, charged before it is forwarded and given back if the server refuses it. New training
+    runs are not here: they are counted when a run is actually created (`OwnedModels.record`), because a create that
+    fails server-side is retried by the SDK and must not use up the budget."""
     if path == "/api/v1/optim_step":
         return "optim_steps", 1
-    if path == "/api/v1/create_model":
-        return "training_runs", 1
     if path == "/api/v1/asample":
         try:
             return "sampled_sequences", max(1, int(request.get("num_samples", 1)))
@@ -141,21 +151,27 @@ class OwnedModels:
         with self._lock:
             self._ids.add(model_id)
 
-    def record(self, path: str, request: dict, status: int, response: bytes) -> None:
+    def record(self, path: str, request: dict, status: int, response: bytes) -> int:
         """Note the run ids a successful response creates: a `model_id` anywhere in its JSON (create_model's result
         comes back through retrieve_future), or the id a create-via-load names, which the tinker client derives
-        as `<session_id>:train:<model_seq_id>` and no response repeats."""
+        as `<session_id>:train:<model_seq_id>` and no response repeats. Returns how many new runs `create_model`
+        made (its result carries `"type": "create_model"`), for the training-run meter."""
         if not 200 <= status < 300:
-            return
+            return 0
         if path == "/api/v1/load_weights" and request.get("session_id") is not None:
             self.add(f"{request['session_id']}:train:{request.get('model_seq_id')}")
+        created = 0
 
         def walk(value) -> None:
+            nonlocal created
             if isinstance(value, dict):
+                model_id = value.get("model_id")
+                if isinstance(model_id, str) and model_id:
+                    if value.get("type") == "create_model" and not self.owns_id(model_id):
+                        created += 1
+                    self.add(model_id)
                 for key, item in value.items():
-                    if key == "model_id" and isinstance(item, str) and item:
-                        self.add(item)
-                    else:
+                    if key != "model_id":
                         walk(item)
             elif isinstance(value, list):
                 for item in value:
@@ -163,6 +179,7 @@ class OwnedModels:
 
         with contextlib.suppress(ValueError):
             walk(json.loads(response))
+        return created
 
     def owns_id(self, model_id: str) -> bool:
         with self._lock:
@@ -256,10 +273,13 @@ def tuft_proxy_handler(
                 self._send(403, {"error": "forbidden", "message": refusal})
                 return
             charge = _metered(path, request)
-            if charge is not None and not meter.charge(*charge):
+            exhausted = charge[0] if charge is not None and not meter.charge(*charge) else None
+            if path == "/api/v1/create_model" and not meter.has_room("training_runs"):
+                exhausted = "training_runs"
+            if exhausted is not None:
                 self._send(
                     429,
-                    {"error": "budget_exhausted", "message": f"no {charge[0]} left in this episode"},
+                    {"error": "budget_exhausted", "message": f"no {exhausted} left in this episode"},
                     {"Content-Type": "application/json", "x-should-retry": "false"},
                 )
                 return
@@ -268,9 +288,15 @@ def tuft_proxy_handler(
             try:
                 response = client.request(self.command, self.path, content=body, headers=headers)
             except httpx.HTTPError as error:
+                if charge is not None:
+                    meter.add(charge[0], -charge[1])
                 self._send(502, {"error": "upstream", "message": str(error)})
                 return
-            owned.record(path, request, response.status_code, response.content)
+            if charge is not None and response.status_code >= 400:
+                meter.add(charge[0], -charge[1])  # refused: nothing was spent
+            created = owned.record(path, request, response.status_code, response.content)
+            if created:
+                meter.add("training_runs", created)
             passed = {k: v for k, v in response.headers.items() if k.lower() not in _HOP_BY_HOP}
             self._send(response.status_code, response.content, passed)
 
