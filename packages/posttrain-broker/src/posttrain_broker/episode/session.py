@@ -78,12 +78,14 @@ class Scorer:
     def hidden(self, sampler_path: str | None) -> dict:
         return self._pooled_eval(sampler_path, "hidden", self.hidden_items)
 
-    def control(self, sampler_path: str | None, task: TaskBase, items: int) -> dict:
-        """Accuracy on a fixed set of unrelated items, to see what the submission forgot."""
+    def control(self, sampler_path: str | None, task: TaskBase, items: int, split: str = "hidden") -> dict:
+        """Accuracy on a fixed set of unrelated items, to see what the submission forgot. The final score uses the
+        control task's hidden split; `dev_eval` (with `dev_control`) uses its dev split, so the agent never sees the
+        items it is scored on."""
         result = evaluate_sampler(
-            self._sampler(sampler_path), self.tokenizer, task, "hidden", items, self.spec.seed, CONTROL_MAX_TOKENS
+            self._sampler(sampler_path), self.tokenizer, task, split, items, self.spec.seed, CONTROL_MAX_TOKENS
         )
-        return {**asdict(result), "split": "control"}
+        return {**asdict(result), "split": "control" if split == "hidden" else f"control_{split}"}
 
 
 class BudgetedEnvironment:
@@ -143,6 +145,9 @@ class SessionConfig:
     """Unrelated items scored before and after; 0 turns the retention penalty off."""
     control_tolerance: float = CONTROL_TOLERANCE
     control_cap: float = CONTROL_CAP
+    dev_control: bool = False
+    """`dev_eval` also reports the checkpoint's and the untrained model's accuracy on dev-split control items, so the
+    agent can see forgetting before it submits. Off by default: it changes the harness (TASK.md and dev_eval)."""
     command_timeout: int = 600
     budget: Budget = field(default_factory=Budget)
 
@@ -188,6 +193,7 @@ class EpisodeSession:
             control_items=config.control_items,
             control_tolerance=config.control_tolerance,
             control_cap=config.control_cap,
+            dev_control=config.dev_control and bool(config.control_items),
         )
         service = tinker.ServiceClient(base_url=infra.tuft_url, api_key=infra.tuft_api_key)
         hidden_tiers = config.hidden_tiers or (config.tier,)
@@ -195,7 +201,8 @@ class EpisodeSession:
         self.scorer = Scorer(service, hidden_task, self.spec, hidden_tiers, config.hidden_items, config.max_tokens)
         self.workspace = build(self.root / "workspace", self.spec, task, config.budget)
         socket_dir = self.root / "sockets"
-        self.state = BrokerState(meter=Meter(config.budget), dev_eval=self.scorer.dev, base_model=config.base_model)
+        self._control_dev_base: float | None = None
+        self.state = BrokerState(meter=Meter(config.budget), dev_eval=self._dev_eval, base_model=config.base_model)
         self._servers = Servers(socket_dir, infra.tuft_url, infra.tuft_api_key, self.state)
         self._host_bridge = None
         if infra.sandbox == "local":
@@ -224,6 +231,17 @@ class EpisodeSession:
         self.started = time.monotonic()
         self.ended = False
         self.result: dict | None = None
+
+    def _dev_eval(self, sampler_path: str) -> dict:
+        """The dev score, plus with `dev_control` the control accuracy on dev-split items, now and untrained."""
+        result = self.scorer.dev(sampler_path)
+        if not self.spec.dev_control:
+            return result
+        control = SCREENABLE[self.config.control_task]
+        if self._control_dev_base is None:
+            self._control_dev_base = self.scorer.control(None, control, self.config.control_items, "dev")["accuracy"]
+        current = self.scorer.control(sampler_path, control, self.config.control_items, "dev")["accuracy"]
+        return {**result, "control_accuracy": current, "control_base_accuracy": self._control_dev_base}
 
     @property
     def task_text(self) -> str:

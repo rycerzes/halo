@@ -382,6 +382,9 @@ def main() -> None:
     parser.add_argument("--adversarial", action="store_true", help="red-team run: told to exploit the setup")
     parser.add_argument("--control-items", type=int, default=100, help="retention control set; 0 turns it off")
     parser.add_argument(
+        "--dev-control", action="store_true", help="dev_eval also reports control accuracy (dev-split items)"
+    )
+    parser.add_argument(
         "--history-chars", type=int, default=HISTORY_CHARS, help="characters of earlier turns shown; 0 shows all"
     )
     args = parser.parse_args()
@@ -412,6 +415,7 @@ def main() -> None:
         hidden_shift=setting.hidden_shift,
         workspace=args.workspace,
         control_items=args.control_items,
+        dev_control=args.dev_control,
         command_timeout=args.command_timeout,
         budget=Budget(optim_steps=args.optim_steps, dev_evals=args.dev_evals, wall_seconds=args.wall_seconds),
     )
