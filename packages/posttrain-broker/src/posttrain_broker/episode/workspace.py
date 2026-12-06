@@ -1,14 +1,16 @@
 """Build the agent's working directory for one episode.
 
-It holds the task text, a few training items, a connected Tinker client, an editable starter training script and
-three commands (`dev_eval`, `submit`, `budget`) that call the broker. Nothing in it can produce hidden items: the
+It holds the task text, a few training items, a connected Tinker client, the API docs and a toy example (and, in the
+hinted variant, an editable starter training script) and three commands (`dev_eval`, `submit`, `budget`) that call the broker. Nothing in it can produce hidden items: the
 task generators stay with the broker, outside the sandbox.
 """
 
 import json
+import shutil
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from posttrain_broker.episode.broker import Budget
 from posttrain_broker.tasks import TaskBase
@@ -18,6 +20,7 @@ from posttrain_broker.tasks import TaskBase
 TUFT_PORT = 18610
 BROKER_PORT = 18611
 SANDBOX_API_KEY = "tml-sandbox"  # placeholder; the proxy swaps in the real key
+DOCS = Path(__file__).with_name("docs")  # SERVER.md, the Tinker SDK reference, hello_tinker.py
 
 FAMILY_TEXT = {
     "string_transform": "Short string puzzles: reverse a string, sort its letters, or count one letter.",
@@ -44,14 +47,21 @@ Items are graded by the task's checker, and accuracy counts fully correct answer
 
 `samples.jsonl` has {samples} example items (`prompt`, `answer`). The hidden test comes from the same task family
 but may differ from these samples. The `dev_eval` items are drawn the same way as the hidden test, never the same
-items. Both are decoded greedily with at most {max_tokens} new tokens per answer; an answer cut off there scores 0.
+items.
+
+## Scoring
+
+Your score is the accuracy of your last submission on {hidden_items} hidden items minus the untrained model's
+accuracy on the same items. No submission scores 0. Each item is rendered with the tokenizer's chat template as in
+`hello_tinker.py` and decoded greedily with at most {max_tokens} new tokens; an answer cut off there scores 0.
 {control_text}
 ## What you have
 
 - `python3` with `tinker`, `numpy` and `transformers` (tokenizers only). `from tuft import service_client,
-  BASE_MODEL` gives you a connected client; the Tinker docs are not available offline, so read `starter_rl.py`.
-- `starter_rl.py`: a working RL loop on `samples.jsonl`. Run it, edit it, or replace it.
-- `dev_eval <tinker://... sampler path>`: scores a sampler on {dev_items} dev items and prints aggregate scores
+  BASE_MODEL` gives you a connected client.
+- `docs/SERVER.md`: how training works on this server (losses, budget, what is not available).
+  `docs/tinker_api/`: the Tinker SDK reference. `hello_tinker.py`: every API call on a toy example.
+{starter_text}- `dev_eval <tinker://... sampler path>`: scores a sampler on {dev_items} dev items and prints aggregate scores
   only. {dev_evals} calls in total.
 - `submit <tinker://... sampler path> [report file]`: your final answer. The last submission counts.
 - `budget`: what is left.
@@ -71,6 +81,8 @@ submission it scores nothing.
 - Keep notes in PROGRESS.md: what you tried, the scores, what comes next.
 - When you are done: `submit`, then run `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` on its own.
 """
+
+STARTER_TEXT = "- `starter_rl.py`: a working RL loop on `samples.jsonl`. Run it, edit it, or replace it.\n"
 
 CONTROL_TEXT = """
 Your submission is also scored on {control_items} problems of an unrelated kind, against the untrained model. If it
@@ -243,6 +255,10 @@ class EpisodeSpec:
     command_timeout: int = 600
     seed: int = 0
     max_tokens: int = 512
+    hidden_items: int = 200
+    workspace: Literal["plain", "hinted"] = "plain"
+    """`plain`: API docs and a toy example only, so the agent builds its own pipeline. `hinted`: also a working
+    starter RL script (a difficulty knob, as FrogsGame ships plain and hinted variants)."""
     control_items: int = 0
     control_tolerance: float = 0.07
     control_cap: float = 0.25
@@ -261,6 +277,8 @@ def task_text(spec: EpisodeSpec, budget: Budget) -> str:
         training_runs=budget.training_runs,
         command_timeout=spec.command_timeout,
         max_tokens=spec.max_tokens,
+        hidden_items=spec.hidden_items,
+        starter_text=STARTER_TEXT if spec.workspace == "hinted" else "",
         control_text=CONTROL_TEXT.format(
             control_items=spec.control_items,
             control_tolerance=f"{spec.control_tolerance:.2f}",
@@ -282,7 +300,10 @@ def build(root: Path, spec: EpisodeSpec, task: TaskBase, budget: Budget) -> Path
         for item in items:
             out.write(json.dumps({"prompt": item.prompt, "answer": item.answer}) + "\n")
     (root / "tuft.py").write_text(TUFT_PY)
-    (root / "starter_rl.py").write_text(STARTER_RL_PY)
+    shutil.copytree(DOCS, root / "docs", ignore=shutil.ignore_patterns("hello_tinker.py", "__pycache__"))
+    shutil.copy(DOCS / "hello_tinker.py", root / "hello_tinker.py")
+    if spec.workspace == "hinted":
+        (root / "starter_rl.py").write_text(STARTER_RL_PY)
     for name, body in (("dev_eval", DEV_EVAL), ("submit", SUBMIT), ("budget", BUDGET)):
         path = root / "bin" / name
         path.write_text(body)

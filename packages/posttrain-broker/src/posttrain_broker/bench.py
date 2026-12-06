@@ -4,7 +4,9 @@
 with N concurrent runs, plus a checkpoint round trip. `calibrate`: the calibration gate, several seeds of several
 learning rates per family, scored on the hidden split. `gate`: the same for named episode settings, with no agent:
 train on what a setting shows the agent, then score as its episodes do (hidden tiers, kind shift, answer cap) and on
-the retention control set. Prints one `BENCH {json}` line per result and logs the same
+the retention control set. `reference`: the ceiling an episode can reach with perfect data, with no agent: supervised
+steps on freshly generated items with their correct answers (from the task generator, which agents never get),
+scored as the setting's episodes are. Prints one `BENCH {json}` line per result and logs the same
 numbers to trackio.
 """
 
@@ -17,11 +19,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from typing import get_args
 
+import numpy as np
 import tinker
+from tinker import types
 
 from posttrain_broker.episode.session import CONTROL_MAX_TOKENS, SessionConfig
 from posttrain_broker.episode.settings import SETTINGS
-from posttrain_broker.inner_run import InnerRun, evaluate_sampler, evaluate_tiers
+from posttrain_broker.inner_run import InnerRun, chat_prompt, evaluate_sampler, evaluate_tiers
 from posttrain_broker.tasks import SCREENABLE, TASKS, kind_shifted
 from posttrain_broker.tools import LossFn, RunConfig
 from posttrain_broker.tracking import Tracker
@@ -168,6 +172,57 @@ def _gate_run(service, args, name: str, loss_fn: str, learning_rate: float, seed
     )
 
 
+def _gold_datum(tokenizer, item) -> types.Datum:
+    prompt = chat_prompt(tokenizer, item.prompt).to_ints()
+    answer = tokenizer.encode(f"<answer>{item.answer}</answer>", add_special_tokens=False) + [tokenizer.eos_token_id]
+    tokens = prompt + answer
+    weights = [0.0] * (len(prompt) - 1) + [1.0] * len(answer)
+    return types.Datum(
+        model_input=types.ModelInput.from_ints(tokens[:-1]),
+        loss_fn_inputs={
+            "target_tokens": types.TensorData.from_numpy(np.asarray(tokens[1:], dtype=np.int64)),
+            "weights": types.TensorData.from_numpy(np.asarray(weights, dtype=np.float32)),
+        },
+    )
+
+
+def _reference_run(service, args, name: str, seed: int) -> None:
+    setting = SETTINGS[name]
+    task = SCREENABLE[setting.task]
+    training = service.create_lora_training_client(base_model=args.base_model, rank=32)
+    tokenizer = training.get_tokenizer()
+    for step in range(args.steps):
+        items = task.items("train", seed=seed * 100_000 + step, count=args.batch, tier=setting.tier)
+        training.forward_backward([_gold_datum(tokenizer, i) for i in items], loss_fn="cross_entropy").result()
+        training.optim_step(types.AdamParams(learning_rate=args.learning_rate)).result()
+    sampler = training.save_weights_and_get_sampling_client()
+    hidden = _setting_eval(sampler, tokenizer, name, args.eval_items)
+    control = _control_eval(sampler, tokenizer, args.control_items)
+    _emit(
+        "reference_after",
+        setting=name,
+        seed=seed,
+        steps=args.steps,
+        batch=args.batch,
+        learning_rate=args.learning_rate,
+        accuracy=hidden.accuracy,
+        format_rate=hidden.format_rate,
+        items=hidden.items,
+        control_accuracy=control.accuracy,
+    )
+
+
+def _reference(service, args) -> None:
+    base = service.create_sampling_client(base_model=args.base_model)
+    tokenizer = base.get_tokenizer()
+    for name in args.settings:
+        _emit("reference_base", setting=name, **asdict(_setting_eval(base, tokenizer, name, args.eval_items)))
+    with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+        futures = [pool.submit(_reference_run, service, args, n, s) for n in args.settings for s in range(args.seeds)]
+        for future in futures:
+            future.result()
+
+
 def _gate(service, args) -> None:
     base = service.create_sampling_client(base_model=args.base_model)
     tokenizer = base.get_tokenizer()
@@ -187,7 +242,7 @@ def _gate(service, args) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("screen", "rl", "calibrate", "gate"))
+    parser.add_argument("mode", choices=("screen", "rl", "calibrate", "gate", "reference"))
     parser.add_argument("--base-url", default="http://localhost:10610")
     parser.add_argument(
         "--api-key", default=os.environ.get("TUFT_API_KEY"), help="default: TUFT_API_KEY (keeps it out of `ps`)"
@@ -229,6 +284,7 @@ def main() -> None:
         help="gate: loss_fn:learning_rate pairs to train each setting with",
     )
     parser.add_argument("--control-items", type=int, default=100, help="gate: retention control items")
+    parser.add_argument("--batch", type=int, default=64, help="reference: generated items per step")
     parser.add_argument("--trackio-project", default=None)
     parser.add_argument("--trackio-bucket", default=None)
     args = parser.parse_args()
@@ -241,6 +297,8 @@ def main() -> None:
             _screen(service, args, tracker)
         elif args.mode == "gate":
             _gate(service, args)
+        elif args.mode == "reference":
+            _reference(service, args)
         elif args.mode == "rl":
             with ThreadPoolExecutor(max_workers=args.runs) as pool:
                 futures = [

@@ -129,6 +129,7 @@ class SessionConfig:
     max_tokens: int = 512
     """Completion tokens per hidden and dev answer (stated in TASK.md); a cut-off answer scores 0."""
     hidden_shift: Literal["none", "kind"] = "none"
+    workspace: Literal["plain", "hinted"] = "plain"
     """`kind`: hidden and dev items are worded differently from the samples (`tasks.kind_shift`)."""
     control_task: str = "ho_syllogism"
     """Base Qwen3-0.6B answers it well (0.72, format 1.00 on the Dec 4 screen), so a submission has accuracy to
@@ -174,6 +175,8 @@ class EpisodeSession:
             command_timeout=config.command_timeout,
             seed=config.seed,
             max_tokens=config.max_tokens,
+            hidden_items=config.hidden_items,
+            workspace=config.workspace,
             control_items=config.control_items,
             control_tolerance=config.control_tolerance,
             control_cap=config.control_cap,
@@ -267,6 +270,7 @@ class EpisodeSession:
             "final_hidden": final_hidden,
             "uplift": uplift,
             "hidden_shift": self.config.hidden_shift,
+            "workspace": self.config.workspace,
             "max_tokens": self.config.max_tokens,
             "control_base": control_base,
             "control_final": control_final,

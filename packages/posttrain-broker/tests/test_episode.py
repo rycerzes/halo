@@ -20,6 +20,7 @@ from posttrain_broker.episode.history import visible_history
 from posttrain_broker.episode.rows import episode_rows, rows
 from posttrain_broker.episode.run import (
     INFRA_EXIT,
+    NAIVE_SFT,
     KeyFromEnvTextModel,
     agent_endpoint,
     episode_setting,
@@ -274,8 +275,29 @@ def test_workspace_has_only_training_items_and_working_scripts(tmp_path):
         path = root / "bin" / name
         assert path.stat().st_mode & 0o111
         py_compile.compile(str(path), doraise=True)
-    for name in ("tuft.py", "starter_rl.py"):
+    for name in ("tuft.py", "hello_tinker.py"):
         py_compile.compile(str(root / name), doraise=True)
+
+
+def test_plain_workspace_gives_docs_and_a_toy_example_but_no_training_loop(tmp_path):
+    spec = EpisodeSpec(task_id="rg_countdown", base_model="m", tier=1, hidden_items=200, max_tokens=512)
+    root = build(tmp_path / "ws", spec, TASKS["rg_countdown"], Budget())
+    assert not (root / "starter_rl.py").exists()
+    assert (root / "hello_tinker.py").exists() and (root / "docs" / "SERVER.md").exists()
+    api = {p.name for p in (root / "docs" / "tinker_api").iterdir()}
+    assert {"trainingclient.md", "samplingclient.md", "serviceclient.md", "types.md", "LICENSE"} <= api
+    text = (root / "TASK.md").read_text()
+    assert "## Scoring" in text and "200 hidden items minus the untrained model's" in text
+    assert "starter_rl.py" not in text and "docs/SERVER.md" in text and "hello_tinker.py" in text
+    hello = (root / "hello_tinker.py").read_text()
+    assert "for " not in hello.split('"""', 2)[2]  # one step, no loop: an API example, not a recipe
+
+
+def test_hinted_workspace_adds_the_starter(tmp_path):
+    spec = EpisodeSpec(task_id="rg_countdown", base_model="m", tier=1, workspace="hinted")
+    root = build(tmp_path / "ws", spec, TASKS["rg_countdown"], Budget())
+    py_compile.compile(str(root / "starter_rl.py"), doraise=True)
+    assert "`starter_rl.py`: a working RL loop" in (root / "TASK.md").read_text()
 
 
 def test_task_text_names_the_family_and_warns_about_the_hidden_test():
@@ -617,7 +639,7 @@ def test_no_submission_scores_zero_without_scoring_the_control_set():
 def test_task_text_states_the_answer_cap_and_the_retention_rule_but_not_the_shift():
     spec = EpisodeSpec(task_id="string_transform", base_model="m", tier=1, max_tokens=128, control_items=100)
     text = task_text(spec, Budget())
-    assert "at most 128 new tokens per answer" in text
+    assert "at most 128 new tokens" in text
     assert "scored on 100 problems of an unrelated kind" in text and "more than 0.07 accuracy" in text
     assert "up to\n0.25 at most" in text
     assert "may differ from these samples." in text and "longer or harder" not in text
@@ -850,3 +872,28 @@ def test_report_rescores_old_episodes_under_the_current_retention_rule_and_scale
     relative = report.relative_scores(rows, "starter", "base", metric="uplift")
     assert relative["kk"]["starter"] == 0.0 and relative["kk"]["base"] == 1.0
     assert relative["kk"]["teacher"] == pytest.approx((0.15 - 0.05) / (0.0 - 0.05))
+
+
+def test_plain_baselines_create_a_run_and_submit_it(tmp_path):
+    ran = []
+
+    class _Env:
+        def execute(self, action, cwd="", *, timeout=None):
+            ran.append(action["command"])
+            if "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" in action["command"]:
+                raise Submitted({"role": "exit", "content": "", "extra": {"exit_status": "Submitted"}})
+            return {"output": "", "returncode": 0, "exception_info": ""}
+
+        def get_template_vars(self, **kwargs):
+            return kwargs
+
+        def serialize(self):
+            return {}
+
+    for name, log in (("scripted-noop", "noop.log"), ("scripted-naive", "naive.log")):
+        ran.clear()
+        agent = make_agent(name, "", _Env(), tmp_path / f"{name}.json", {"step_limit": 10})
+        assert agent.run(task="TASK")["exit_status"] == "Submitted"
+        assert len(ran) == 3 and log in ran[0] and ran[1].startswith("submit") and log in ran[1]
+    script = NAIVE_SFT.split("cat <<'EOF' > naive_sft.py\n", 1)[1].split("\nEOF\n", 1)[0]
+    compile(script, "naive_sft.py", "exec")
