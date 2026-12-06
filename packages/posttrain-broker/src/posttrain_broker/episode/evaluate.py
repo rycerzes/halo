@@ -8,7 +8,8 @@ episodes per setting (every setting by default: the training settings and the he
 episode seed derived from the judge's seed and the setting, so the two runs see the same tasks and items. Episodes
 run `--concurrency` at a time. One whose services failed is run again once. The last line printed is
 `RESULT {json}`: mean reward and uplift over the training settings and over the held-out ones, the submission rate,
-and the per-setting summary from `report.py`.
+and the per-setting summary from `report.py`. Before any episode, `preflight.py`'s checks run on the episodes'
+arguments; on a failure the RESULT line names it and the exit code is 2.
 """
 
 import argparse
@@ -19,9 +20,13 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from posttrain_broker.episode import report
-from posttrain_broker.episode.run import INFRA_EXIT
+import httpx
+
+from posttrain_broker.episode import preflight, report
+from posttrain_broker.episode.run import INFRA_EXIT, SCRIPTED
 from posttrain_broker.episode.settings import SETTINGS
+
+PREFLIGHT_EXIT = 2
 
 
 def episode_seed(judge_seed: int, setting: str, index: int) -> int:
@@ -79,6 +84,31 @@ def summarize(root: Path, planned: set[str]) -> dict:
     }
 
 
+def preflight_checks(passthrough: list[str], client: httpx.Client) -> list[preflight.Check]:
+    """The preflight for the episodes `passthrough` describes: no vLLM check for a scripted agent, and no jail checks
+    in local mode, which runs no sandbox."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--sandbox-python", type=Path, default=None)
+    parser.add_argument("--agent-model", default=None)
+    parser.add_argument("--agent-api-base", default=None)
+    parser.add_argument("--tuft-url", default="http://localhost:10610")
+    parser.add_argument("--base-model", default="Qwen/Qwen3-0.6B")
+    parser.add_argument("--local", action="store_true")
+    episode, _ = parser.parse_known_args(passthrough)
+    skip = {"proc", "sandbox"} if episode.local else set()
+    if episode.agent_model in SCRIPTED:
+        skip.add("vllm")
+    return preflight.build_checks(
+        sandbox_python=episode.sandbox_python,
+        agent_model=episode.agent_model,
+        agent_api_base=episode.agent_api_base,
+        tuft_urls=[episode.tuft_url],
+        base_model=episode.base_model,
+        skip=skip,
+        client=client,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--seed", type=int, required=True, help="the judge's seed")
@@ -91,6 +121,12 @@ def main() -> None:
     if "--out" in passthrough or "--setting" in passthrough or "--seed" in passthrough:
         parser.error("--out, --setting and --seed are set per episode")
     args.out.mkdir(parents=True, exist_ok=True)
+    with httpx.Client() as client:
+        try:
+            preflight.run(preflight_checks(passthrough, client))
+        except preflight.PreflightError as error:
+            print("RESULT " + json.dumps({"seed": args.seed, "preflight_failed": str(error)}), flush=True)  # noqa: T201
+            sys.exit(PREFLIGHT_EXIT)
     episodes = plan(args.seed, args.settings, args.episodes, args.label)
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         codes = list(

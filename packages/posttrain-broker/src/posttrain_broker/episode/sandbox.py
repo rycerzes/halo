@@ -23,6 +23,7 @@ from posttrain_broker.episode.workspace import BROKER_PORT, SANDBOX_API_KEY, TUF
 SOCKETS_IN_SANDBOX = "/run/pb"
 BRIDGE_IN_SANDBOX = "/opt/pb/bridge.py"
 _SYSTEM_DIRS = ("/usr", "/bin", "/lib", "/lib64", "/sbin", "/etc")
+FULL_PROC = Path("/run/fullproc")
 
 
 def sandbox_env(base_model: str, workspace: Path, python_bin: Path, hf_home: Path | None) -> dict[str, str]:
@@ -97,6 +98,52 @@ def bwrap_args(workspace: Path, socket_dir: Path, python: Path, hf_home: Path | 
         BRIDGE_IN_SANDBOX,
     ]
     return args
+
+
+def _probe_jail() -> subprocess.CompletedProcess:
+    """One empty jail with the namespaces and the fresh /proc an episode's commands get."""
+    return subprocess.run(
+        [
+            "env",
+            "-i",
+            "bwrap",
+            "--unshare-all",
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "true",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def ensure_full_proc() -> str:
+    """Make a bwrap jail able to mount its own /proc in this container, and say how; idempotent.
+
+    The kernel mounts a fresh proc in a jail only while some proc mount in the container is fully visible. A GPU
+    container's is not (the NVIDIA runtime mounts over /proc/driver/nvidia, and Docker masks more), so a clean procfs
+    goes at FULL_PROC. Binding the host's /proc into the jail instead would expose the broker's environment. Raises
+    when a jail still cannot start, with bwrap's message and the container flags it needs.
+    """
+    if _probe_jail().returncode == 0:
+        return "a jail mounts /proc as is"
+    FULL_PROC.mkdir(parents=True, exist_ok=True)
+    mount = subprocess.run(["mount", "-t", "proc", "proc", str(FULL_PROC)], capture_output=True, text=True)
+    probe = _probe_jail()
+    if probe.returncode == 0:
+        return f"mounted a clean proc at {FULL_PROC}"
+    raise RuntimeError(
+        f"bwrap cannot start a jail: {probe.stderr.strip() or probe.returncode}; mounting {FULL_PROC}: "
+        f"{mount.stderr.strip() or 'done'}. Run the container as root with --cap-add SYS_ADMIN --security-opt "
+        "seccomp=unconfined --security-opt apparmor=unconfined, or with --privileged."
+    )
 
 
 def bridge_prelude(python: str = "python3") -> str:

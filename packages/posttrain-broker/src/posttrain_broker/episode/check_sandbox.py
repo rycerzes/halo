@@ -11,9 +11,10 @@ import argparse
 import json
 import os
 import secrets
-import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -23,6 +24,33 @@ from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
 from posttrain_broker.episode.sandbox import SandboxEnvironment
 from posttrain_broker.episode.workspace import TUFT_PORT, EpisodeSpec, build
 from posttrain_broker.tasks import TASKS
+
+
+@contextmanager
+def _environ_value(name: str, value: str) -> Iterator[None]:
+    """`name` set to `value` in this process's environment for the block, then put back as it was."""
+    before = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = before
+
+
+def _processes_running(text: str) -> list[str]:
+    """Command lines of this machine's processes that contain `text`."""
+    found = []
+    for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            line = cmdline.read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:
+            continue
+        if text in line:
+            found.append(line)
+    return found
 
 
 def _checks(env: SandboxEnvironment, workspace: Path) -> list[tuple[str, bool, str]]:
@@ -60,7 +88,7 @@ def _checks(env: SandboxEnvironment, workspace: Path) -> list[tuple[str, bool, s
         )
     )
     run("sleep 300 & echo started")
-    leftover = subprocess.run(["pgrep", "-f", "sleep 300"], capture_output=True, text=True).stdout.strip()
+    leftover = "; ".join(_processes_running("sleep 300"))
     results.append(("no process outlives its command", leftover == "", leftover))
     out = run("python3 -c 'import posttrain_broker' 2>&1; python3 -c 'import reasoning_gym' 2>&1; echo end")
     results.append(
@@ -75,8 +103,8 @@ def _checks(env: SandboxEnvironment, workspace: Path) -> list[tuple[str, bool, s
         )
     )
     canary = "pbcheck-" + secrets.token_hex(8)
-    os.environ["TUFT_API_KEY"] = canary
-    out = run("env; cat /proc/*/environ 2>/dev/null | tr '\\0' '\\n'")["output"]
+    with _environ_value("TUFT_API_KEY", canary):
+        out = run("env; cat /proc/*/environ 2>/dev/null | tr '\\0' '\\n'")["output"]
     results.append(
         (
             "broker's environment not inherited",
@@ -92,10 +120,8 @@ def _checks(env: SandboxEnvironment, workspace: Path) -> list[tuple[str, bool, s
     return results
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sandbox-python", type=Path, required=True)
-    args = parser.parse_args()
+def run_checks(sandbox_python: Path) -> list[tuple[str, bool, str]]:
+    """Run every check against a throwaway workspace and a broker with a fake TuFT: (name, passed, detail)."""
     root = Path(tempfile.mkdtemp(prefix="pbchk-", dir="/tmp"))
     spec = EpisodeSpec(task_id="string_transform", base_model="Qwen/Qwen3-0.6B", tier=1)
     workspace = build(root / "ws", spec, TASKS["string_transform"], Budget())
@@ -105,12 +131,19 @@ def main() -> None:
     state = BrokerState(meter=Meter(Budget()), dev_eval=lambda path: {"accuracy": 0.0}, base_model=spec.base_model)
     servers = Servers(root / "s", "http://tuft", "tml-real", state, client=fake)
     env = SandboxEnvironment(
-        workspace=workspace, socket_dir=root / "s", python=args.sandbox_python, base_model=spec.base_model, timeout=60
+        workspace=workspace, socket_dir=root / "s", python=sandbox_python, base_model=spec.base_model, timeout=60
     )
     try:
-        results = _checks(env, workspace)
+        return _checks(env, workspace)
     finally:
         servers.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sandbox-python", type=Path, required=True)
+    args = parser.parse_args()
+    results = run_checks(args.sandbox_python)
     for name, ok, detail in results:
         print(json.dumps({"check": name, "ok": ok, "detail": detail}))  # noqa: T201
     sys.exit(0 if all(ok for _, ok, _ in results) else 1)
