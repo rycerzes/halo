@@ -128,6 +128,7 @@ def test_harness_version_hashes_the_installed_sources():
         (["--concurrency", "5"], False),
         (["--concurrency", "8", "--tuft-url", "http://a", "--tuft-url", "http://b"], True),
         (["--concurrency", "9", "--tuft-url", "http://a", "--tuft-url", "http://b"], False),
+        (["--concurrency", "8", "--max-per-tuft", "8"], True),
     ],
 )
 def test_evaluate_refuses_more_than_four_episodes_per_tuft_server(argv, ok, tmp_path, monkeypatch):

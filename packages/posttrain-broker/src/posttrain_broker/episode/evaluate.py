@@ -28,9 +28,10 @@ from posttrain_broker.episode.settings import SETTINGS
 
 PREFLIGHT_EXIT = 2
 MAX_EPISODES_PER_TUFT = 4
-"""Episodes sharing one TuFT server at once. The Dec 6 teacher batch ran 12-16 against two A100 servers: TuFT ran
-out of GPU memory (21 episodes lost) and commands timed out (23); at 5 per server (Dec 5) the starter's commands
-already passed their 600 s limit, and at 3 per server (Dec 6 validation) one of 38 episodes timed out."""
+"""Default for `--max-per-tuft`, episodes sharing one TuFT server at once. Measured on the Dec 6 teacher batch (A100
+80 GB servers, from the budget line in each observation): a median 35 s per optimizer step at 3-4 episodes per
+server, 103 s at 5-6 and 172 s at 7-8, so each server did less training in total above 4, and at 7-8 it ran out of
+GPU memory (21 episodes lost). Raise it only for a server measured to hold more (e.g. a B200)."""
 
 
 def episode_seed(judge_seed: int, setting: str, index: int) -> int:
@@ -123,15 +124,16 @@ def main() -> None:
         "--concurrency",
         type=int,
         default=MAX_EPISODES_PER_TUFT,
-        help=f"episodes at once; at most {MAX_EPISODES_PER_TUFT} per TuFT server",
+        help="episodes at once; at most --max-per-tuft per TuFT server",
     )
+    parser.add_argument("--max-per-tuft", type=int, default=MAX_EPISODES_PER_TUFT)
     parser.add_argument("--label", default="policy", help="arm name in the episode folders (a-z, 0-9, _)")
     args, passthrough = parser.parse_known_args()
     tuft_servers = max(1, passthrough.count("--tuft-url"))
-    if not 1 <= args.concurrency <= MAX_EPISODES_PER_TUFT * tuft_servers:
+    if not 1 <= args.concurrency <= args.max_per_tuft * tuft_servers:
         parser.error(
-            f"--concurrency {args.concurrency}: at most {MAX_EPISODES_PER_TUFT} episodes per TuFT server "
-            f"({tuft_servers} given); more ran TuFT out of GPU memory and out of time on Dec 6"
+            f"--concurrency {args.concurrency}: at most {args.max_per_tuft} episodes per TuFT server "
+            f"({tuft_servers} given; see MAX_EPISODES_PER_TUFT)"
         )
     if "--out" in passthrough or "--setting" in passthrough or "--seed" in passthrough:
         parser.error("--out, --setting and --seed are set per episode")

@@ -39,7 +39,8 @@ local_flag=--local
 mkdir -p "$OUT/claims" "$OUT/results"
 # Slots: at most MAX_PER_TUFT episodes share one TuFT server, however many workers drain its queue. A slot is an
 # atomic mkdir on the share, held for one episode; one older than 2 h belonged to a worker that died mid-episode.
-# The Dec 6 batch ran 12-16 at once on two servers: TuFT ran out of GPU memory and commands timed out.
+# On Dec 6 (A100 servers) a median optimizer step took 35 s at 3-4 episodes per server, 103 s at 5-6 and 172 s at
+# 7-8, where TuFT also ran out of GPU memory; see evaluate.MAX_EPISODES_PER_TUFT.
 MAX_PER_TUFT=${MAX_PER_TUFT:-4}
 slot_root="$OUT/slots/$(printf '%s' "$TUFT_URL" | sha256sum | cut -c1-12)"
 slot=""
