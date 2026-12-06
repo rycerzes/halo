@@ -852,7 +852,9 @@ def test_an_episode_whose_services_failed_is_run_once_more_and_kept_under_its_na
 
     monkeypatch.setattr(evaluate.subprocess, "run", fake_run)
     folder = tmp_path / "eval-kk_shift-policy-s1"
-    assert evaluate.run_episode(folder, ["--setting", "kk_shift"], []) == 0
+    servers = evaluate.TuftPool(["http://tuft-a", "http://tuft-b"], max_per_server=1)
+    code, used = evaluate.run_episode(folder, ["--setting", "kk_shift"], [], servers)
+    assert code == 0 and len(used) == 2
     assert json.loads((folder / "result.json").read_text())["code"] == 0
     assert json.loads((tmp_path / "eval-kk_shift-policy-s1.infra" / "result.json").read_text())["code"] == INFRA_EXIT
 

@@ -67,16 +67,16 @@ def steps(checks: list[preflight.Check]) -> list[str]:
 
 def test_evaluate_checks_everything_a_real_agent_needs():
     passthrough = ["--agent-model", "openai/lightning", "--agent-api-base", "http://vllm/v1"]
-    passthrough += ["--tuft-url", "http://tuft:10610", "--sandbox-python", "/opt/sbx/bin/python"]
+    passthrough += ["--sandbox-python", "/opt/sbx/bin/python"]
     with httpx.Client() as client:
-        checks = evaluate.preflight_checks(passthrough, client)
-    assert steps(checks) == ["gpus", "proc", "sandbox", "vllm", "tuft", "hub"]
+        checks = evaluate.preflight_checks(passthrough, ["http://tuft:10610", "http://tuft:10611"], client)
+    assert steps(checks) == ["gpus", "proc", "sandbox", "vllm", "tuft", "tuft", "hub"]
 
 
 def test_evaluate_skips_vllm_for_a_scripted_agent_and_the_jail_in_local_mode():
     passthrough = ["--agent-model", "scripted-starter", "--sandbox-python", "/opt/sbx/bin/python", "--local"]
     with httpx.Client() as client:
-        checks = evaluate.preflight_checks(passthrough, client)
+        checks = evaluate.preflight_checks(passthrough, ["http://tuft:10610"], client)
     assert steps(checks) == ["gpus", "tuft", "hub"]
 
 
