@@ -20,7 +20,10 @@ set -a
 source <(grep -E '^(TUFT_API_KEY|AGENT_API_KEY)=' "$ENV_FILE")
 set +a
 : "${TUFT_API_KEY:?missing in env file}" "${AGENT_API_KEY:?missing in env file}"
-export PKG_B64=$(tar -C "$pkg_root" --no-xattrs --exclude='__pycache__' --exclude='.pytest_cache' -czf - pyproject.toml src 2>/dev/null | base64 | tr -d '\n')
+pkg_tgz=$(mktemp)
+bash "$pkg_root/deploy/build_package.sh" "$pkg_tgz"
+export PKG_B64=$(base64 < "$pkg_tgz" | tr -d '\n')
+rm -f "$pkg_tgz"
 export ENTRY_B64=$(base64 < "$here/episode_worker.sh" | tr -d '\n')
 export ENV_ID=$(az containerapp env show -g "$RG" -n "$ENV_NAME" --query id -o tsv)
 export LOCATION=$(az containerapp env show -g "$RG" -n "$ENV_NAME" --query location -o tsv)

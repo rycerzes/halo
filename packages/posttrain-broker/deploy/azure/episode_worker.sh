@@ -9,6 +9,9 @@
 #   OUT             the mounted share (default /mnt/out)    WORK   local scratch (default /tmp)
 #   QUEUE           queue folder name           TUFT_URL, TUFT_API_KEY   the TuFT server for this worker
 #   AGENT_API_KEY   the agent model's key
+#   MAX_PER_TUFT    episodes at once against one TuFT server, over all workers on the share (default 4)
+# Before anything is copied to the share, every secret value this worker holds is blanked out of the episode's files
+# and log (`posttrain_broker.episode.redaction`); if that fails, only the status is uploaded.
 set -euo pipefail
 export UV_EXCLUDE_NEWER=${UV_EXCLUDE_NEWER:-2026-12-05T00:00:00Z}
 OUT=${OUT:-/mnt/out}
@@ -34,14 +37,37 @@ setup() {
 local_flag=--local
 [ "$SANDBOX" = bwrap ] && local_flag=""
 mkdir -p "$OUT/claims" "$OUT/results"
+# Slots: at most MAX_PER_TUFT episodes share one TuFT server, however many workers drain its queue. A slot is an
+# atomic mkdir on the share, held for one episode; one older than 2 h belonged to a worker that died mid-episode.
+# The Dec 6 batch ran 12-16 at once on two servers: TuFT ran out of GPU memory and commands timed out.
+MAX_PER_TUFT=${MAX_PER_TUFT:-4}
+slot_root="$OUT/slots/$(printf '%s' "$TUFT_URL" | sha256sum | cut -c1-12)"
+slot=""
+acquire_slot() {
+  mkdir -p "$slot_root"
+  while true; do
+    find "$slot_root" -mindepth 1 -maxdepth 1 -type d -mmin +120 -exec rm -rf {} + 2> /dev/null || true
+    for i in $(seq 1 "$MAX_PER_TUFT"); do
+      if mkdir "$slot_root/$i" 2> /dev/null; then
+        slot="$slot_root/$i"
+        echo "$(hostname) $$ $(date -u +%FT%TZ)" > "$slot/owner"
+        return
+      fi
+    done
+    sleep 20
+  done
+}
+release_slot() { if [ -n "$slot" ]; then rm -rf "$slot"; slot=""; fi; }
+trap release_slot EXIT
 while true; do
+  acquire_slot
   claimed=""
   for spec in "$OUT/queues/$QUEUE"/*.args; do
     [ -e "$spec" ] || break
     id=$(basename "$spec" .args)
     if mkdir "$OUT/claims/$id" 2> /dev/null; then claimed=$id; break; fi
   done
-  [ -n "$claimed" ] || { echo "WORKER queue $QUEUE empty"; exit 0; }
+  [ -n "$claimed" ] || { release_slot; echo "WORKER queue $QUEUE empty"; exit 0; }
   args=$(cat "$OUT/queues/$QUEUE/$claimed.args")
   local_out=$W/ep/$claimed
   dest="$OUT/results/$claimed"
@@ -54,14 +80,20 @@ while true; do
     $local_flag --out "$local_out" --tuft-url "$TUFT_URL" --sandbox-python "$W/sbx/bin/python" --hf-home "$W/hf" \
     > "$W/$claimed.log" 2>&1 || code=$?
   # 3: a service failed (run.py's INFRA_EXIT), so the episode says nothing about the agent and is rerun.
+  release_slot
   case $code in 0) status=done ;; 3) status=infra ;; *) status=failed ;; esac
-  tail -n 60 "$W/$claimed.log" > "$dest/log_tail.txt"
-  for f in result.json trajectory.json; do [ -f "$local_out/$f" ] && cp "$local_out/$f" "$dest/"; done
-  if [ -d "$local_out/workspace" ]; then
-    mkdir -p "$dest/workspace"
-    find "$local_out/workspace" -maxdepth 1 -type f \( -name '*.py' -o -name '*.md' -o -name '*.txt' \) -size -2M \
-      -exec cp {} "$dest/workspace/" \;
+  if "$W/host/bin/python" -m posttrain_broker.episode.redaction "$local_out" "$W/$claimed.log"; then
+    tail -n 60 "$W/$claimed.log" > "$dest/log_tail.txt"
+    for f in result.json trajectory.json; do [ -f "$local_out/$f" ] && cp "$local_out/$f" "$dest/"; done
+    if [ -d "$local_out/workspace" ]; then
+      mkdir -p "$dest/workspace"
+      find "$local_out/workspace" -maxdepth 1 -type f \( -name '*.py' -o -name '*.md' -o -name '*.txt' \) -size -2M \
+        -exec cp {} "$dest/workspace/" \;
+    fi
+  else
+    status=unredacted  # nothing but the status leaves this machine
   fi
+  rm -f "$W/$claimed.log"
   echo "$status" > "$dest/status"
   echo "EPISODE_END $claimed $status"
   rm -rf "$local_out"

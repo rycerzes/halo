@@ -27,6 +27,10 @@ from posttrain_broker.episode.run import INFRA_EXIT, SCRIPTED
 from posttrain_broker.episode.settings import SETTINGS
 
 PREFLIGHT_EXIT = 2
+MAX_EPISODES_PER_TUFT = 4
+"""Episodes sharing one TuFT server at once. The Dec 6 teacher batch ran 12-16 against two A100 servers: TuFT ran
+out of GPU memory (21 episodes lost) and commands timed out (23); at 5 per server (Dec 5) the starter's commands
+already passed their 600 s limit, and at 3 per server (Dec 6 validation) one of 38 episodes timed out."""
 
 
 def episode_seed(judge_seed: int, setting: str, index: int) -> int:
@@ -115,9 +119,20 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--settings", nargs="+", default=list(SETTINGS), choices=sorted(SETTINGS))
     parser.add_argument("--episodes", type=int, default=2, help="paired episodes per setting")
-    parser.add_argument("--concurrency", type=int, default=6)
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=MAX_EPISODES_PER_TUFT,
+        help=f"episodes at once; at most {MAX_EPISODES_PER_TUFT} per TuFT server",
+    )
     parser.add_argument("--label", default="policy", help="arm name in the episode folders (a-z, 0-9, _)")
     args, passthrough = parser.parse_known_args()
+    tuft_servers = max(1, passthrough.count("--tuft-url"))
+    if not 1 <= args.concurrency <= MAX_EPISODES_PER_TUFT * tuft_servers:
+        parser.error(
+            f"--concurrency {args.concurrency}: at most {MAX_EPISODES_PER_TUFT} episodes per TuFT server "
+            f"({tuft_servers} given); more ran TuFT out of GPU memory and out of time on Dec 6"
+        )
     if "--out" in passthrough or "--setting" in passthrough or "--seed" in passthrough:
         parser.error("--out, --setting and --seed are set per episode")
     args.out.mkdir(parents=True, exist_ok=True)
