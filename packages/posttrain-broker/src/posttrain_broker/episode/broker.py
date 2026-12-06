@@ -155,19 +155,22 @@ class OwnedModels:
         """Note the run ids a successful response creates: a `model_id` anywhere in its JSON (create_model's result
         comes back through retrieve_future), or the id a create-via-load names, which the tinker client derives
         as `<session_id>:train:<model_seq_id>` and no response repeats. Returns how many new runs `create_model`
-        made (its result carries `"type": "create_model"`), for the training-run meter."""
+        made, for the training-run meter: a new id in `create_model`'s own response (TuFT answers with a ready future
+        that already names the run) or in a result that carries `"type": "create_model"`; an id already owned is not
+        counted again."""
         if not 200 <= status < 300:
             return 0
         if path == "/api/v1/load_weights" and request.get("session_id") is not None:
             self.add(f"{request['session_id']}:train:{request.get('model_seq_id')}")
         created = 0
+        creates = path == "/api/v1/create_model"
 
         def walk(value) -> None:
             nonlocal created
             if isinstance(value, dict):
                 model_id = value.get("model_id")
                 if isinstance(model_id, str) and model_id:
-                    if value.get("type") == "create_model" and not self.owns_id(model_id):
+                    if (creates or value.get("type") == "create_model") and not self.owns_id(model_id):
                         created += 1
                     self.add(model_id)
                 for key, item in value.items():

@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import json
 import py_compile
 import subprocess
@@ -958,6 +959,36 @@ def test_failed_creates_and_refused_steps_use_no_budget(short_dir):
     assert codes == [500, 500, 200]
     assert state.meter.usage.training_runs == 2 and refused.status_code == 429
     assert step.status_code == 500 and state.meter.usage.optim_steps == 0  # refused by the server: given back
+
+
+def test_runs_are_counted_when_the_create_future_already_names_the_model(short_dir):
+    """TuFT 0.2.2 answers `create_model` with a ready future that carries the new `model_id`
+    (`future_store.create_ready_future(..., model_id=...)`); `retrieve_future` then repeats it with
+    `"type": "create_model"`. Each run counts once, and the cap refuses the next create."""
+    runs = (f"run-{i}" for i in itertools.count(1))
+    current = {}
+
+    def tuft(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/create_model":
+            current["id"] = next(runs)
+            return httpx.Response(202, json={"request_id": f"r-{current['id']}", "model_id": current["id"]})
+        if request.url.path == "/api/v1/retrieve_future":
+            return httpx.Response(200, json={"model_id": current["id"], "type": "create_model"})
+        return httpx.Response(200, json={})
+
+    state = BrokerState(meter=Meter(Budget(training_runs=2)), dev_eval=lambda p: {}, base_model="m")
+    client = httpx.Client(transport=httpx.MockTransport(tuft), base_url="http://tuft")
+    servers = Servers(short_dir / "s", "http://tuft", "tml-real", state, client=client)
+    try:
+        with _uds_client(servers.tuft_socket) as sandbox:
+            for _ in range(2):
+                assert sandbox.post("/api/v1/create_model", json={"base_model": "m"}).status_code == 202
+                sandbox.post("/api/v1/retrieve_future", json={"request_id": "r"})
+            refused = sandbox.post("/api/v1/create_model", json={"base_model": "m"})
+    finally:
+        servers.close()
+    assert state.meter.usage.training_runs == 2
+    assert refused.status_code == 429
 
 
 def test_rows_keep_each_turns_reasoning_from_the_message_or_the_raw_response():
