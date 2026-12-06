@@ -3,12 +3,14 @@
 
 Runs commands through `SandboxEnvironment` against a broker with a fake TuFT and prints one line per check. Exits 1
 if any check fails. The checks are the S2 gate: the broker is reachable, nothing else on the network is, the
-system is read-only, no process outlives its command, the task generators can't be imported, and the submit
-marker still ends the episode.
+system is read-only, no process outlives its command, the task generators can't be imported, the broker's
+environment (its keys) does not reach the sandbox, and the submit marker still ends the episode.
 """
 
 import argparse
 import json
+import os
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -70,6 +72,16 @@ def _checks(env: SandboxEnvironment, workspace: Path) -> list[tuple[str, bool, s
             "workspace files present",
             all(name in out["output"] for name in ("TASK.md", "hello_tinker.py", "SERVER.md", "tinker_api")),
             out["output"][-200:],
+        )
+    )
+    canary = "pbcheck-" + secrets.token_hex(8)
+    os.environ["TUFT_API_KEY"] = canary
+    out = run("env; cat /proc/*/environ 2>/dev/null | tr '\\0' '\\n'")["output"]
+    results.append(
+        (
+            "broker's environment not inherited",
+            canary not in out and "PB_BASE_MODEL=" in out,
+            "key seen" if canary in out else out[-200:],
         )
     )
     try:

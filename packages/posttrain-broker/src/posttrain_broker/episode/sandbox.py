@@ -68,11 +68,13 @@ def python_prefixes(python: Path) -> list[str]:
 
 def bwrap_args(workspace: Path, socket_dir: Path, python: Path, hf_home: Path | None) -> list[str]:
     # bwrap applies mounts in order: the fresh /tmp, /proc and /dev go first so that binds under them (a venv or
-    # a workspace in /tmp) stay visible.
+    # a workspace in /tmp) stay visible. --clearenv: bwrap passes on its caller's environment, which holds the
+    # broker's keys; the sandbox gets only the variables set after it with --setenv.
     args = [
         "--unshare-all",
         "--die-with-parent",
         "--new-session",
+        "--clearenv",
         "--tmpfs",
         "/tmp",
         "--proc",
@@ -130,7 +132,10 @@ class SandboxEnvironment(BubblewrapEnvironment):
             cwd=str(workspace),
             env=sandbox_env(base_model, workspace, python.parent, hf_home),
             timeout=timeout,
-            wrapper_args=bwrap_args(workspace, socket_dir, python, hf_home),
+            # bwrap stays PID 1 inside the sandbox, so its own environment is readable there as /proc/1/environ:
+            # start it with an empty one. --clearenv in bwrap_args covers the command bwrap runs.
+            executable="env",
+            wrapper_args=["-i", "bwrap", *bwrap_args(workspace, socket_dir, python, hf_home)],
             python=str(python),
             **kwargs,
         )

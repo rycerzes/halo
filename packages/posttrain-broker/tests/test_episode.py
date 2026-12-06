@@ -310,6 +310,7 @@ def test_bwrap_args_unshare_everything_and_bind_the_sockets(tmp_path):
     args = bwrap_args(tmp_path / "ws", tmp_path / "s", Path(sys.executable), None)
     assert args[:3] == ["--unshare-all", "--die-with-parent", "--new-session"]
     assert "--share-net" not in args
+    assert "--clearenv" in args
     joined = " ".join(args)
     assert f"--bind {tmp_path / 's'} /run/pb" in joined
     assert "/opt/pb/bridge.py" in joined
