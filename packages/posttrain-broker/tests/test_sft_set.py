@@ -72,3 +72,6 @@ def test_classify_sorts_episodes_by_outcome():
     assert classify({**ok, "uplift": 0.01}) == "low_uplift"
     assert classify({**ok, "final_hidden": None}) == "no_submission"
     assert classify({**ok, "usage": {"used": {"training_runs": 8, "optim_steps": 5}}}) == "spoiled"
+    # teach3 (stamped, after the metering fix): all 8 runs used by choice, uplift +0.195, control held.
+    stamped = {**ok, "harness": {"build": "d64eafc2"}, "usage": {"used": {"training_runs": 8, "optim_steps": 27}}}
+    assert classify(stamped) == "pass"

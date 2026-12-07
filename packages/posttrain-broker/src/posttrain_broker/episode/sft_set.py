@@ -13,7 +13,8 @@ Episodes are sorted by their result (`classify`):
   collapse is the training the episode ran, so its training turns (writing, editing or running training code) and
   submissions are left out; the rest (reading the docs, writing data generators and solvers, evaluating, one action
   per reply) is kept. This is step-level salvage: good steps from an episode whose outcome is not wanted.
-- `spoiled` (all training runs used with few optimizer steps: the TuFT out-of-memory window), `no_submission` and
+- `spoiled` (before the metering fix, all training runs used with few optimizer steps: the TuFT out-of-memory
+  window), `no_submission` and
   `low_uplift`: nothing is kept.
 Rows whose prompt shows a redacted secret are left out wherever they come from.
 """
@@ -60,8 +61,14 @@ def split_action(action: str) -> tuple[str, str]:
 
 
 def classify(result: dict) -> str:
+    """`spoiled` applies only to episodes without a build stamp (`harness`): those ran before the metering fix
+    (`0f20fbcb`), when SDK retries of a failed create used up the training runs. Later, all 8 runs can be a choice."""
     used = (result.get("usage") or {}).get("used") or {}
-    if used.get("training_runs", 0) >= 8 and used.get("optim_steps", 0) < SPOILED_MAX_STEPS:
+    if (
+        "harness" not in result
+        and used.get("training_runs", 0) >= 8
+        and used.get("optim_steps", 0) < SPOILED_MAX_STEPS
+    ):
         return "spoiled"
     if result.get("final_hidden") is None:
         return "no_submission"
