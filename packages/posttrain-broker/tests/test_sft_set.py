@@ -1,4 +1,40 @@
-from posttrain_broker.episode.sft_set import classify, training_turns
+from pathlib import Path
+
+import pytest
+from posttrain_broker.episode.sft_set import batch_name, classify, close_fence, in_test, training_turns, uniform
+
+
+def test_uniform_gives_every_message_the_same_keys():
+    assert uniform({"role": "user", "content": "obs"}) == {"role": "user", "content": "obs", "reasoning_content": ""}
+    reply = {"role": "assistant", "content": "a", "reasoning_content": "think"}
+    assert uniform(reply) == reply
+    with pytest.raises(ValueError, match="tool_calls"):
+        uniform({"role": "assistant", "content": "", "tool_calls": []})
+
+
+def test_test_split_takes_whole_episodes_at_about_the_fraction():
+    ids = [f"teach3w5-kk_cap-kimi-s{seed}" for seed in range(2000)]
+    held = [i for i in ids if in_test(i, 0.05)]
+    assert 60 < len(held) < 140
+    assert held == [i for i in ids if in_test(i, 0.05)]  # the same episode always lands in the same split
+    assert not any(in_test(i, 0.0) for i in ids)
+
+
+def test_batch_name_is_the_folder_above_results():
+    assert batch_name(Path("episodes/teach3/results")) == "teach3"
+    assert batch_name(Path("episodes/lbase2")) == "lbase2"
+
+
+def test_close_fence_closes_only_a_single_unclosed_action_block():
+    """16% of the replies kept from teach1-3 end before their closing fence (Kimi stopped there); the harness accepts
+    them, but the student should learn the closed form."""
+    unclosed = "THOUGHT: eval it.\n\n```mswea_bash_command\ndev_eval tinker://x/sampler_weights/s16 2>&1 | tee e.log\n"
+    assert close_fence(unclosed) == (unclosed.rstrip("\n") + "\n```", True)
+    closed = "THOUGHT: x\n```mswea_bash_command\nls\n```"
+    assert close_fence(closed) == (closed, False)
+    two = "```mswea_bash_command\nls\n```mswea_bash_command\npwd\n"
+    assert close_fence(two) == (two, False)
+    assert close_fence("no action here") == ("no action here", False)
 
 
 def _row(turn, command):
