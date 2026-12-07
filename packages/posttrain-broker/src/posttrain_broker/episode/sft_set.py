@@ -33,9 +33,30 @@ MAX_CONTROL_DROP = 0.07
 SPOILED_MAX_STEPS = 30
 TRAINING_CODE = re.compile(
     r"forward_backward|optim_step|AdamParams|learning_rate|\blr\s*=|--lr\b|--epochs?\b|loss_fn|cross_entropy"
+    r"|create_lora_training_client"
 )
-WRITES_FILE = re.compile(r"(?:cat|tee)\s+(?:<<-?\s*['\"]?\w+['\"]?\s*)?>?\s*([\w./-]+\.py)")
-RUNS_OR_EDITS = re.compile(r"(?:python3?|sed\s+-i[^\n]*?|patch)\s+[^\n|;&]*?([\w./-]+\.py)")
+WRITES_FILE = re.compile(r"(?:cat|tee)\s+(?:<<-?\s*['\"]?\w+['\"]?\s*)?>?\s*([\w./-]+\.(?:py|sh))")
+RUNS_OR_EDITS = re.compile(r"(?:python3?|bash|sh|sed\s+-i[^\n]*?|patch)\s+[^\n|;&]*?([\w./-]+\.(?:py|sh))")
+HEREDOC = re.compile(
+    r"^(?P<head>[^\n]*<<-?\s*['\"]?(?P<tag>\w+)['\"]?[^\n]*)\n(?P<body>.*?)\n(?P=tag)[ \t]*$", re.M | re.S
+)
+CODE_HEREDOC = re.compile(r"\.(?:py|sh)\b|python3?\s+-|\b(?:ba)?sh\b")
+INLINE_CODE = re.compile(r"^.*(?:python3?\s+-c|sed\s+-i)\s.*$", re.M)
+COPIES = re.compile(r"\b(?:cp|mv)\s+([\w./-]+\.(?:py|sh))\s+([\w./-]+\.(?:py|sh))")
+SUBMIT = re.compile(r"(?:^|[;&|]\s*)(?:bin/)?submit\s", re.M)
+
+
+def split_action(action: str) -> tuple[str, str]:
+    """(commands, code): `commands` is the action without the text of its here-documents; `code` is the text of the
+    ones written to a .py or .sh file or fed to Python or a shell, plus `python -c` and `sed -i` lines. Notes and reports written
+    with a here-document are in neither, so a note that quotes a training command is not training."""
+    code = []
+    for match in HEREDOC.finditer(action):
+        if CODE_HEREDOC.search(match["head"]):
+            code.append(match["body"])
+    commands = HEREDOC.sub(lambda m: m["head"], action)
+    code.extend(INLINE_CODE.findall(commands))
+    return commands, "\n".join(code)
 
 
 def classify(result: dict) -> str:
@@ -60,19 +81,26 @@ def _action(row: dict) -> str:
 
 
 def training_turns(rows: list[dict]) -> set[int]:
-    """Turns that write, edit or run training code, submit, or end the episode. A file counts as training code once a turn writes it
-    with training calls in it; later turns that run or edit it count too."""
+    """Turns that write, edit or run training code, submit, or end the episode. Training calls count only in code the
+    turn writes to a file or runs (`split_action`), not in a docs grep or a note. A .py or .sh file counts as training
+    code once a turn writes it with training calls in it, and so does a copy of it; later turns that run or edit it,
+    or name it in code they run, count too."""
     training_files: set[str] = set()
     turns = set()
     for row in rows:
-        action = _action(row)
-        written = {Path(f).name for f in WRITES_FILE.findall(action)}
-        if TRAINING_CODE.search(action):
+        commands, code = split_action(_action(row))
+        written = {Path(f).name for f in WRITES_FILE.findall(commands)}
+        for source, copy in COPIES.findall(commands):
+            if Path(source).name in training_files:
+                training_files.add(Path(copy).name)
+        if TRAINING_CODE.search(code):
             training_files |= written
             turns.add(row["turn"])
-        elif {Path(f).name for f in RUNS_OR_EDITS.findall(action)} & training_files:
+        elif {Path(f).name for f in RUNS_OR_EDITS.findall(f"{commands}\n{code}")} & training_files or any(
+            name in code for name in training_files
+        ):
             turns.add(row["turn"])
-        if re.search(r"(^|[\s;&|])(bin/)?submit\s", action) or SUBMIT_MARKER in action:
+        if SUBMIT.search(commands) or SUBMIT_MARKER in commands:
             turns.add(row["turn"])
     return turns
 
