@@ -1,0 +1,75 @@
+# NVIDIA Nemotron 3.5 Lightning, LoRA SFT on one H200 (EP1) on teacher episodes of the posttrain-broker environment:
+# the agent that post-trains a small model (packages/posttrain-broker). LoRA targets and memory handling as in
+# nemotron-3.5-lightning-ep8-lora.yaml; EP1 holds all 128 experts per MoE layer on one GPU.
+# Data: one row per agent decision (posttrain_broker.episode.sft_set), the conversation the agent saw plus its reply;
+# only the last reply trains, with its reasoning. Lightning's template renders earlier turns' reasoning as an empty
+# <think></think>, so the context matches what the model sees in an episode. Config `teach3` (771 train rows) is the
+# batch whose harness matches the eval; the shared `test` split is 7 whole episodes (67 rows), so test_size stays unset.
+# Measured (SFT pilot 1, 1x H200, Halo 1.3.0 Hopper image): 80 GB peak at 16,384 packed, 6.75 s a step at 2 packed
+# rows (about 4.3k tokens/s). 771 rows pack into about 584 rows of 16,384 an epoch: 8 a step is about 73 steps an
+# epoch, 146 over two.
+# Launch: halo launch sft <this config>
+
+# --- Model ---
+model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+moe_balancing: bias_update
+
+# --- Dataset ---
+dataset:
+- rycerzes/halo-lightning-agent-sft:teach3
+conversation_field: messages
+train_on_last_assistant_only: true    # one reply per row; earlier replies in the row are context
+
+# --- Parallelism & MoE precision ---
+expert_parallel_size: 1               # one GPU; grouped expert-LoRA still runs (DeepEP dispatch is a no-op)
+fp32_grad_reduce: true
+
+# --- LoRA ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- in_proj
+- out_proj
+- up_proj
+- down_proj
+merge_expert_lora_on_save: true       # each save is a servable merged checkpoint (63 GB) plus its resume adapter
+
+# --- Attention & sequence ---
+packing: true
+max_length: 16384                     # sft_set drops the few rows longer than this
+
+# --- Training schedule ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8        # 8 packed rows a step
+num_train_epochs: 2.0
+
+# --- Optimizer & LR schedule ---
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 7                       # about 5% of the run
+
+# --- Checkpointing & evaluation ---
+save_steps: 73                        # about one save per epoch
+save_total_limit: 2
+save_only_model: true
+eval_strategy: steps
+eval_steps: 25
+eval_on_start: true                   # the base model's test loss
+output_dir: checkpoints/nemotron-3.5-lightning-ep1-lora-posttrain-agent
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none                       # metrics go to trackio from the run's log (outside the training environment)
+remove_unused_columns: false
+dataloader_num_workers: 2
+
+# --- Tokens & chat template ---
+pad_token: <unk>
+assistant_message_template: "<|im_start|>assistant\n"

@@ -1,7 +1,40 @@
 from pathlib import Path
 
 import pytest
-from posttrain_broker.episode.sft_set import batch_name, classify, close_fence, in_test, training_turns, uniform
+from posttrain_broker.episode.sft_set import (
+    batch_name,
+    classify,
+    close_fence,
+    eval_arm_ids,
+    first_person,
+    in_test,
+    training_turns,
+    uniform,
+)
+
+
+def test_first_person_rewrites_the_teachers_references_to_itself():
+    """Phrasings from teach1-3's trained replies."""
+    assert first_person("one bash block command. Kimi needs to manage 30 mins 60 actions") == (
+        "one bash block command. I need to manage 30 mins 60 actions",
+        1,
+    )
+    assert first_person("Kimi should do. Kimi will inspect the exact training") == (
+        "I should do. I will inspect the exact training",
+        2,
+    )
+    assert first_person("As Kimi, I should execute this task") == ("I should execute this task", 1)
+    assert first_person("Kimi has 30 min. Kimi outputs exact canonical.") == (
+        "I have 30 min. I output exact canonical.",
+        2,
+    )
+    # Left for the caller, which drops the row: no first-person form reads right.
+    assert first_person("(I agent identity Kimi perhaps no meaning)")[1] == 0
+
+
+def test_eval_arm_ids_rename_the_arm_only_inside_episode_ids():
+    text = "cd /srv/ep/ep/teach3w5-kk_cap-kimi-s2026/workspace && echo kimi-k3"
+    assert eval_arm_ids(text) == "cd /srv/ep/ep/teach3w5-kk_cap-policy-s2026/workspace && echo kimi-k3"
 
 
 def test_uniform_gives_every_message_the_same_keys():
