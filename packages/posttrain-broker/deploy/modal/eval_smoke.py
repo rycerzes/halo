@@ -3,10 +3,11 @@
     PB_GPU=B200:2 modal run deploy/modal/eval_smoke.py [--out DIR]   # from packages/posttrain-broker
 
 GPU 0 serves the policy with deploy/judge/serve_policy.sh; deploy/judge/eval_node.sh then runs as the judges would,
-its one TuFT server on GPU 1, for two episodes each of st_kind and base_near, all four at once (PB_SMOKE_SETTINGS,
-PB_SMOKE_EPISODES, PB_SMOKE_CONCURRENCY and PB_SMOKE_MBS, TuFT's micro_batch_size, change that). The log streams
-to Modal and the output folder (episodes, summary.json, server logs, vLLM facts, decode probe, GPU memory every 5 s)
-comes back as a tarball to --out. Weights and vLLM's compile cache sit on the Volume `pb-hf-cache`.
+its one TuFT server on GPU 1, for two episodes each of st_kind and base_near, all four at once. PB_SMOKE_SETTINGS,
+PB_SMOKE_EPISODES and PB_SMOKE_CONCURRENCY change that; PB_SMOKE_MBS, PB_SMOKE_MAX_LORAS and PB_SMOKE_FRACTION set
+the TuFT config (the B200 sweep's pick: 8, 16 and 0.2). The log streams to Modal and the output folder (episodes,
+summary.json, server logs, vLLM facts, decode probe, GPU memory every 5 s) comes back as a tarball to --out. Weights
+and vLLM's compile cache sit on the Volume `pb-hf-cache`.
 
 Handoff task 3 (BF16 vs NVFP4 Lightning) serves another checkpoint with PB_SMOKE_MODEL and PB_SMOKE_REVISION; first
 PB_SMOKE_LOAD_ONLY=1 with PB_GPU=B200 checks that vLLM loads it, answers, and how fast it decodes, with no TuFT or
@@ -51,6 +52,8 @@ image = (
             "PB_SMOKE_EPISODES": os.environ.get("PB_SMOKE_EPISODES", "2"),
             "PB_SMOKE_CONCURRENCY": os.environ.get("PB_SMOKE_CONCURRENCY", "4"),
             "PB_SMOKE_MBS": os.environ.get("PB_SMOKE_MBS", ""),
+            "PB_SMOKE_MAX_LORAS": os.environ.get("PB_SMOKE_MAX_LORAS", ""),
+            "PB_SMOKE_FRACTION": os.environ.get("PB_SMOKE_FRACTION", ""),
             "PB_SMOKE_MODEL": os.environ.get("PB_SMOKE_MODEL", ""),
             "PB_SMOKE_REVISION": os.environ.get("PB_SMOKE_REVISION", ""),
             "PB_SMOKE_LOAD_ONLY": os.environ.get("PB_SMOKE_LOAD_ONLY", "0"),

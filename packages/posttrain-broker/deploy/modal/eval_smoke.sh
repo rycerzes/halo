@@ -2,8 +2,9 @@
 # Runs inside the Modal container (2 GPUs): the policy on GPU 0 through deploy/judge/serve_policy.sh, then the eval
 # command deploy/judge/eval_node.sh with its TuFT server on GPU 1, as a judges' node would run them: by default 2
 # episodes each of st_kind and base_near (as one judge seed runs per setting), all 4 at once on the one TuFT server
-# (evaluate.py's default cap per server). PB_SMOKE_EPISODES, PB_SMOKE_CONCURRENCY and PB_SMOKE_MBS (TuFT's
-# micro_batch_size; unset keeps TuFT's default of 1) change that. PB_SMOKE_MODEL and PB_SMOKE_REVISION serve another
+# (evaluate.py's default cap per server). PB_SMOKE_EPISODES, PB_SMOKE_CONCURRENCY, PB_SMOKE_MBS, PB_SMOKE_MAX_LORAS
+# and PB_SMOKE_FRACTION (eval_node.sh's --tuft-micro-batch, --tuft-max-loras, --tuft-sampling-fraction; unset keeps
+# tuft_config.yaml) change that. PB_SMOKE_MODEL and PB_SMOKE_REVISION serve another
 # checkpoint (handoff task 3: the NVFP4 Lightning); PB_SMOKE_LOAD_ONLY=1 stops after vLLM is up, one prompt and the
 # decode probe, on one GPU. Writes to /out: vllm.log, vllm-facts.txt, decode.jsonl, gpu-memory.csv, eval/ (episodes,
 # summary.json, tuft-*.log) and timings. Prints variable NAMES only.
@@ -60,11 +61,13 @@ except Exception: print('ANSWER FAILED', raw[-500:])"
 fi
 
 EPISODES=${PB_SMOKE_EPISODES:-2} CONCURRENCY=${PB_SMOKE_CONCURRENCY:-4} MBS=${PB_SMOKE_MBS:-}
-section "eval: eval_node.sh, TuFT on GPU 1 (micro_batch_size ${MBS:-1}), ${PB_SMOKE_SETTINGS:-st_kind base_near}, $EPISODES each, $CONCURRENCY at a time"
+LORAS=${PB_SMOKE_MAX_LORAS:-} FRACTION=${PB_SMOKE_FRACTION:-}
+section "eval: eval_node.sh, TuFT on GPU 1 (micro_batch_size ${MBS:-1}, max_loras ${LORAS:-8}, fraction ${FRACTION:-0.4}), ${PB_SMOKE_SETTINGS:-st_kind base_near}, $EPISODES each, $CONCURRENCY at a time"
 cd /opt/pb-src
 s=$(t)
 bash deploy/judge/eval_node.sh --policy-url http://127.0.0.1:8000/v1 --seed 0 --out /out/eval --tuft-gpus 1 \
-  --concurrency "$CONCURRENCY" ${MBS:+--tuft-micro-batch "$MBS"} -- --settings ${PB_SMOKE_SETTINGS:-st_kind base_near} \
+  --concurrency "$CONCURRENCY" ${MBS:+--tuft-micro-batch "$MBS"} ${LORAS:+--tuft-max-loras "$LORAS"} \
+  ${FRACTION:+--tuft-sampling-fraction "$FRACTION"} -- --settings ${PB_SMOKE_SETTINGS:-st_kind base_near} \
   --episodes "$EPISODES" 2>&1 | tee /out/eval.log | \
   grep -E "^(PREFLIGHT|RESULT)|eval_node.sh"
 echo "eval_node rc=${PIPESTATUS[0]} $(( $(t) - s )) s"
