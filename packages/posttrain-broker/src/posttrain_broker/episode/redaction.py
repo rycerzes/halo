@@ -8,7 +8,8 @@ environment, and nothing behind it caught the keys):
 2. `redact_value` blanks the exact secret values out of each command's output before the agent, the model
    provider or the trajectory sees it (`session.BudgetedEnvironment`).
 3. `python -m posttrain_broker.episode.redaction <path>...` blanks them out of an episode's files before a worker
-   uploads them, reading the values from its own environment; it prints counts, never values.
+   uploads them, reading the values from its own environment; it prints counts, never values. It then exits non-zero
+   naming any file whose bytes still hold a value (a binary file), so the worker uploads nothing but the status.
 """
 
 import os
@@ -86,13 +87,34 @@ def redact_tree(paths: Iterable[Path], values: tuple[str, ...]) -> tuple[int, in
     return files_changed, blanked
 
 
+def files_with_secrets(paths: Iterable[Path], values: tuple[str, ...]) -> list[Path]:
+    """Files under `paths` whose bytes still hold a secret value: binary files, which `redact_tree` does not edit, or
+    a text file it could not decode. Checked after `redact_tree`, so an upload of the whole episode folder fails closed."""
+    needles = [value.encode() for value in values]
+    found = []
+    for path in paths:
+        files = [path] if path.is_file() else sorted(p for p in path.rglob("*") if p.is_file())
+        for file in files:
+            try:
+                data = file.read_bytes()
+            except OSError:
+                continue
+            if any(needle in data for needle in needles):
+                found.append(file)
+    return found
+
+
 def main() -> None:
     paths = [Path(p) for p in sys.argv[1:]]
     if not paths:
         sys.exit("usage: python -m posttrain_broker.episode.redaction <file or directory>...")
     values = secret_values(value for name, value in os.environ.items() if is_secret(name, value))
-    files_changed, blanked = redact_tree((p for p in paths if p.exists()), values)
+    existing = [p for p in paths if p.exists()]
+    files_changed, blanked = redact_tree(existing, values)
     print(f"REDACTED values_known={len(values)} files_changed={files_changed} occurrences={blanked}")  # noqa: T201
+    left = files_with_secrets(existing, values)
+    if left:
+        sys.exit("UNREDACTED secret values remain in: " + ", ".join(str(f) for f in left))
 
 
 if __name__ == "__main__":

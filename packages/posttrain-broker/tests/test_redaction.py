@@ -88,6 +88,34 @@ def test_redaction_cli_reads_the_values_from_its_own_environment(tmp_path):
     assert (tmp_path / "log.txt").read_text() == f"leaked {REDACTED}"
 
 
+def test_redaction_cli_fails_on_a_secret_it_cannot_blank_and_names_only_the_file(tmp_path):
+    """Workers upload the whole episode folder, binary files included; a secret left in one must stop the upload."""
+    (tmp_path / "data.npy").write_bytes(b"\x93NUMPY" + TUFT.encode() + b"\x00")
+    (tmp_path / "log.txt").write_text(f"leaked {TUFT}")
+    done = subprocess.run(
+        [sys.executable, "-m", "posttrain_broker.episode.redaction", str(tmp_path)],
+        env={"TUFT_API_KEY": TUFT, "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode != 0
+    assert "data.npy" in done.stdout + done.stderr and TUFT not in done.stdout + done.stderr
+    assert (tmp_path / "log.txt").read_text() == f"leaked {REDACTED}"
+
+
+def test_redaction_cli_passes_binary_files_without_secrets(tmp_path):
+    (tmp_path / "data.npy").write_bytes(b"\x93NUMPY\x00\x01")
+    done = subprocess.run(
+        [sys.executable, "-m", "posttrain_broker.episode.redaction", str(tmp_path)],
+        env={"TUFT_API_KEY": TUFT, "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0
+
+
 def test_the_agent_key_lives_on_the_model_class_not_in_the_environment_or_trajectory(tmp_path, monkeypatch):
     monkeypatch.setattr(KeyFromEnvTextModel, "api_key", AGENT)
     seen = {}
