@@ -26,6 +26,12 @@ Rows whose prompt shows a redacted secret are left out wherever they come from.
 The trained reply's action block is closed when the teacher stopped before its closing fence (`close_fence`): the
 harness reads such a reply since `285e7e5a`, but the student should learn the full format. Earlier replies in the
 prompt stay as the agent saw them.
+
+The teacher sometimes names itself in its reasoning ("Kimi needs to act…", 64 trained replies in teach1-3), which would
+teach the student to call itself Kimi. `first_person` rewrites those references; a trained reply that still names the
+teacher is dropped (`dropped_names_teacher` in the summary). Earlier turns keep no reasoning: the chat template does
+not render it, so a row holds what the model is shown. Episode ids in every message take the eval's arm name
+(`…-kimi-s2026` -> `…-policy-s2026`), as the paths the eval agent sees will read.
 """
 
 import argparse
@@ -59,6 +65,29 @@ INLINE_CODE = re.compile(r"^.*(?:python3?\s+-c|sed\s+-i)\s.*$", re.M)
 COPIES = re.compile(r"\b(?:cp|mv)\s+([\w./-]+\.(?:py|sh))\s+([\w./-]+\.(?:py|sh))")
 SUBMIT = re.compile(r"(?:^|[;&|]\s*)(?:bin/)?submit\s", re.M)
 ACTION_FENCE = "```mswea_bash_command"
+TEACHER = "Kimi"
+AS_TEACHER = re.compile(rf"\bAs {TEACHER}, I\b")
+TEACHER_MODAL = re.compile(rf"\b{TEACHER} (should|will|can|must|could|would|may|might)\b")
+TEACHER_VERB = {"needs": "need", "has": "have", "outputs": "output", "wants": "want", "does": "do", "is": "am"}
+TEACHER_VERB_RE = re.compile(rf"\b{TEACHER} ({'|'.join(TEACHER_VERB)})\b")
+NAMES_TEACHER = re.compile(rf"\b{TEACHER}\b")
+ARM_IN_EPISODE_ID = re.compile(r"(?<=-)kimi(?=-s\d+)")
+"""Episode ids carry the agent arm (`teach3w5-kk_cap-kimi-s2026`); the eval names its arm `policy`."""
+EVAL_ARM = "policy"
+
+
+def first_person(text: str) -> tuple[str, int]:
+    """(text, rewrites): the teacher's references to itself by name, in the first person ("Kimi needs to act" ->
+    "I need to act"). A trained reply that names its teacher teaches the student to call itself by that name."""
+    text, a = AS_TEACHER.subn("I", text)
+    text, b = TEACHER_MODAL.subn(lambda m: f"I {m[1]}", text)
+    text, c = TEACHER_VERB_RE.subn(lambda m: f"I {TEACHER_VERB[m[1]]}", text)
+    return text, a + b + c
+
+
+def eval_arm_ids(text: str) -> str:
+    """Episode ids with the eval's arm name, so the paths the agent sees and copies read as they will in the eval."""
+    return ARM_IN_EPISODE_ID.sub(EVAL_ARM, text)
 
 
 def uniform(message: dict) -> dict:
@@ -149,22 +178,41 @@ def training_turns(rows: list[dict]) -> set[int]:
     return turns
 
 
-def episode_set(episode: Path) -> tuple[str, list[dict]]:
-    """(class, kept rows) for one episode folder."""
+def episode_set(episode: Path) -> tuple[str, list[dict], Counter]:
+    """(class, kept rows, rows dropped by reason) for one episode folder."""
     result = json.loads((episode / "result.json").read_text())
     kind = classify(result)
+    dropped_rows: Counter = Counter()
     if kind not in ("pass", "collapse"):
-        return kind, []
+        return kind, [], dropped_rows
     rows = episode_rows(episode)
     dropped = training_turns(rows) if kind == "collapse" else set()
     kept = []
     for row in rows:
         if row["error"] or row["turn"] in dropped:
             continue
-        reply = row["completion"][0]
-        content, closed = close_fence(reply.get("content") or "")
-        messages = [uniform(m) for m in [*row["prompt"], {**reply, "content": content}]]
-        if any(REDACTED in str(m.get("content", "")) for m in messages):
+        reply = uniform(row["completion"][0])
+        content, closed = close_fence(reply["content"])
+        content, rewrites = first_person(content)
+        reasoning, more = first_person(reply["reasoning_content"])
+        reply = {**reply, "content": content, "reasoning_content": reasoning}
+        # Earlier turns' reasoning is blank: Lightning's template renders it as an empty <think></think> anyway, so the
+        # rows hold exactly what the model is shown (and no earlier self-reference by name).
+        # Earlier replies get the same first-person rewrite as when they were trained, so every row agrees on them.
+        history = [
+            {
+                **m,
+                "reasoning_content": "",
+                "content": first_person(m["content"])[0] if m["role"] == "assistant" else m["content"],
+            }
+            for m in map(uniform, row["prompt"])
+        ]
+        messages = [*history, reply]
+        messages = [{k: eval_arm_ids(v) for k, v in m.items()} for m in messages]
+        if any(REDACTED in m["content"] for m in messages):
+            continue
+        if NAMES_TEACHER.search(reply["content"] + reply["reasoning_content"]):
+            dropped_rows["names_teacher"] += 1
             continue
         kept.append(
             {
@@ -174,9 +222,10 @@ def episode_set(episode: Path) -> tuple[str, list[dict]]:
                 "turn": row["turn"],
                 "tier": kind,
                 "fence_closed": closed,
+                "identity_rewrites": rewrites + more,
             }
         )
-    return kind, kept
+    return kind, kept, dropped_rows
 
 
 def batch_name(results: Path) -> str:
@@ -218,7 +267,8 @@ def main() -> None:
     for results in args.results:
         batch = batch_name(results)
         for episode in sorted(p for p in results.iterdir() if (p / "result.json").exists()):
-            kind, kept = episode_set(episode)
+            kind, kept, dropped_rows = episode_set(episode)
+            rows.update({f"dropped_{reason}": n for reason, n in dropped_rows.items()})
             episodes[f"{batch}/{kind}"] += 1
             # "" for episodes without a build stamp (teach1): a null first in the file would type the column null for
             # the JSON loader, which then refuses the later batches' commits.
@@ -230,6 +280,7 @@ def main() -> None:
                     continue
                 files[split].write(json.dumps({**row, "batch": batch, "build": build}) + "\n")
                 rows[f"{split}/{row['tier']}"] += 1
+                rows["identity_rewrites"] += row["identity_rewrites"]
                 by_setting[f"{row['tier']}/{row['setting']}"] += 1
     for f in files.values():
         f.close()
