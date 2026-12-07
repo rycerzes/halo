@@ -1,0 +1,96 @@
+"""Handoff task 2 on Modal: the eval command on a two-GPU node, base Lightning as the policy.
+
+    PB_GPU=B200:2 modal run deploy/modal/eval_smoke.py [--out DIR]   # from packages/posttrain-broker
+
+GPU 0 serves the policy with deploy/judge/serve_policy.sh; deploy/judge/eval_node.sh then runs as the judges would,
+its one TuFT server on GPU 1, for one episode each of st_kind and base_near, two at a time (PB_SMOKE_SETTINGS picks
+other settings). The log streams to Modal and the output folder (episodes, summary.json, server logs, GPU memory
+every 5 s) comes back as a tarball to --out. Weights and vLLM's compile cache sit on the Volume `pb-hf-cache`.
+No secret is sent: the models are public and TuFT gets a throwaway key.
+"""
+
+import datetime
+import io
+import os
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path
+
+import modal
+
+# In the container Modal places this file at /root, where the package is mounted at /opt/pb-src instead.
+PACKAGE = Path(__file__).resolve().parents[2] if modal.is_local() else Path("/opt/pb-src")
+IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
+GPU = os.environ.get("PB_GPU", "B200:2")
+
+image = (
+    modal.Image.from_registry(IMAGE)
+    .entrypoint([])
+    .run_commands(
+        # Modal finds the image's Python as `python`; this image only has `python3`.
+        'command -v python >/dev/null || ln -s "$(command -v python3)" /usr/local/bin/python',
+        f"python3 -m pip install --no-cache-dir 'modal=={modal.__version__}'",
+    )
+    .env(
+        {
+            "VLLM_SERVER_DEV_MODE": "0",
+            "PB_COLD": os.environ.get("PB_COLD", "0"),
+            "PB_IMAGE_TAG": IMAGE.rsplit(":", 1)[1],
+            "PB_SMOKE_SETTINGS": os.environ.get("PB_SMOKE_SETTINGS", "st_kind base_near"),
+        }
+    )
+)
+if modal.is_local():
+    image = image.add_local_dir(
+        PACKAGE, "/opt/pb-src", ignore=[".venv", "**/__pycache__", "**/*.pyc", ".pytest_cache"]
+    )
+app = modal.App("pb-eval-smoke", image=image)
+# Download and compile caches (cache_env.sh); PB_COLD=1 leaves them unused, to time a cold start.
+cache = modal.Volume.from_name("pb-hf-cache", create_if_missing=True)
+
+
+@app.function(gpu=GPU, cpu=16, memory=131072, timeout=5400, volumes={"/cache": cache})
+def smoke() -> tuple[str, bytes]:
+    """Streams the log as it comes; returns it and a tarball of /out (episode sockets left out)."""
+    proc = subprocess.Popen(
+        ["bash", "/opt/pb-src/deploy/modal/eval_smoke.sh"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    lines = []
+    try:
+        for line in proc.stdout:
+            print(line, end="", flush=True)  # noqa: T201
+            lines.append(line)
+        code = proc.wait()
+    finally:
+        cache.commit()
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        tar.add("/out", arcname="out", filter=lambda m: None if "/sockets" in m.name else m)
+    return "".join(lines) + f"\n### exit {code}\n", buffer.getvalue()
+
+
+def source_state() -> str:
+    """The commit this package is at, its changed and untracked files, and its uncommitted diff, if any."""
+    git = ["git", "-C", str(PACKAGE)]
+    head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    status = subprocess.run([*git, "status", "--porcelain", "--", "."], capture_output=True, text=True).stdout
+    state = f"### commit {head}; package tree {'DIRTY' if status else 'clean'}\n"
+    return state + "".join(f"### {line}\n" for line in status.splitlines())
+
+
+@app.local_entrypoint()
+def main(out: str = str(Path(tempfile.gettempdir()) / "posttrain-broker-modal")):
+    started = datetime.datetime.now(datetime.UTC)
+    log, archive = smoke.remote()
+    folder = Path(out) / f"eval-smoke-{GPU.lower().replace(':', 'x')}-{started:%Y%m%dT%H%M%SZ}"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "run.log").write_text(
+        f"### image {IMAGE}\n### gpu {GPU}\n{source_state()}### started {started.isoformat()}\n{log}"
+    )
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        tar.extractall(folder, filter="data")
+    print(f"written: {folder}")  # noqa: T201

@@ -3,10 +3,12 @@
 # with the GPUs, --init and SYS_ADMIN (or --privileged), from packages/posttrain-broker; the policy is served
 # separately (serve_policy.sh) and reached by URL:
 #   bash deploy/judge/eval_node.sh --policy-url http://<vllm>:8000/v1 --seed 0 --out /tmp/eval-seed0 \
-#       [--served-name lightning] [--tuft-gpus "1 2 3 4 5 6 7"] [--concurrency N] [--dry-run] [-- evaluate.py args]
+#       [--served-name lightning] [--tuft-gpus "1 2 3 4 5 6 7"] [--concurrency N] [--policy-wait SECONDS]
+#       [--dry-run] [-- evaluate.py args]
 # It installs the pinned bubblewrap and three venvs (packages resolved as of PIN_DATE), starts one TuFT server per GPU
 # in --tuft-gpus (default: every visible GPU but 0, or GPU 0 alone on a one-GPU node), waits for them, and runs
-# evaluate.py against all of them, one episode per server at a time by default. evaluate.py's preflight runs first;
+# evaluate.py against all of them, one episode per server at a time by default, once the policy answers (it may still
+# be loading: --policy-wait, default 1800 s). evaluate.py's preflight runs first;
 # its RESULT line is the last line printed. --dry-run prints the plan and starts nothing.
 set -euo pipefail
 PIN_DATE=2026-12-04T00:00:00Z
@@ -15,7 +17,7 @@ TUFT_VERSION=0.2.2
 BASE_MODEL=Qwen/Qwen3-0.6B
 PKG=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${PB_WORK:-/opt/pb}
-policy_url="" served_name=lightning seed="" out="" tuft_gpus="" concurrency="" dry_run=0 extra=()
+policy_url="" served_name=lightning seed="" out="" tuft_gpus="" concurrency="" policy_wait=1800 dry_run=0 extra=()
 while [ $# -gt 0 ]; do
   case $1 in
     --policy-url) policy_url=$2; shift 2 ;;
@@ -24,6 +26,7 @@ while [ $# -gt 0 ]; do
     --out) out=$2; shift 2 ;;
     --tuft-gpus) tuft_gpus=$2; shift 2 ;;
     --concurrency) concurrency=$2; shift 2 ;;
+    --policy-wait) policy_wait=$2; shift 2 ;;
     --dry-run) dry_run=1; shift ;;
     --) shift; extra=("$@"); break ;;
     *) echo "eval_node.sh: unknown argument $1" >&2; exit 64 ;;
@@ -83,6 +86,12 @@ for i in "${!gpus[@]}"; do
 done
 for url in "${urls[@]}"; do
   for _ in $(seq 180); do curl -sf "$url/api/v1/healthz" >/dev/null && break; sleep 5; done
+done
+
+waited=0
+until curl -sf "${policy_url%/}/models" >/dev/null; do
+  [ "$waited" -ge "$policy_wait" ] && { echo "eval_node.sh: the policy at $policy_url did not answer in $policy_wait s" >&2; break; }
+  sleep 10; waited=$((waited + 10))
 done
 
 cd /tmp
