@@ -12,6 +12,7 @@ Phases: each server alone with one client, then 6 agents and 6 TuFT workers toge
 evaluate.py's default), then a 12-request burst on vLLM for headroom.
 """
 
+import argparse
 import json
 import os
 import random
@@ -26,7 +27,7 @@ import numpy as np
 import tinker
 from tinker import types
 
-VLLM = os.environ["VLLM_URL"]
+VLLM = os.environ.get("VLLM_URL", "")
 FENCE = re.compile(r"```mswea_bash_command\n")
 TRAJ = Path(os.environ.get("PB_TRAJECTORIES", "/tmp/pb-trajectories"))
 MAX_COMPLETION = 16384
@@ -169,7 +170,40 @@ def tuft_worker(name: str, rl_steps: int, seed: int) -> dict:
     return {k: round(v, 1) for k, v in times.items()}
 
 
+def tuft_load(workers: int, rl_steps: int, label: str) -> None:
+    """TuFT alone: `workers` episodes' training at once, each `rl_steps` starter-shaped steps then a scoring pass."""
+    t = time.monotonic()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        rows = list(pool.map(lambda i: tuft_worker(f"{label}-w{i}", rl_steps, 200 + i), range(workers)))
+    wall = time.monotonic() - t
+    for i, row in enumerate(rows):
+        emit(phase=f"{label}_worker", worker=i, **row)
+
+    def stat(key: str) -> dict:
+        values = [row[key] for row in rows]
+        return {f"{key}_median": round(statistics.median(values), 1), f"{key}_max": round(max(values), 1)}
+
+    emit(
+        phase=f"{label}_summary",
+        workers=workers,
+        rl_steps=rl_steps,
+        wall_s=round(wall, 1),
+        **stat("rl_update_s_median"),
+        **stat("rl_sample_s_median"),
+        **stat("score_300_s"),
+    )
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tuft-only", action="store_true", help="only the TuFT load phase, no vLLM")
+    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--rl-steps", type=int, default=3)
+    parser.add_argument("--label", default="tuft")
+    args = parser.parse_args()
+    if args.tuft_only:
+        tuft_load(args.workers, args.rl_steps, args.label)
+        return
     contexts = prefixes()
     rng = random.Random(0)
     emit(phase="setup", agent_contexts=len(contexts))
