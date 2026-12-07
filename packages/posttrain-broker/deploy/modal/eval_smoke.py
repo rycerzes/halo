@@ -4,8 +4,17 @@
 
 GPU 0 serves the policy with deploy/judge/serve_policy.sh; deploy/judge/eval_node.sh then runs as the judges would,
 its one TuFT server on GPU 1, for two episodes each of st_kind and base_near, all four at once (PB_SMOKE_SETTINGS,
-PB_SMOKE_EPISODES, PB_SMOKE_CONCURRENCY and PB_SMOKE_MBS, TuFT's micro_batch_size, change that). The log streams to Modal and the output folder (episodes, summary.json, server logs, GPU memory
-every 5 s) comes back as a tarball to --out. Weights and vLLM's compile cache sit on the Volume `pb-hf-cache`.
+PB_SMOKE_EPISODES, PB_SMOKE_CONCURRENCY and PB_SMOKE_MBS, TuFT's micro_batch_size, change that). The log streams
+to Modal and the output folder (episodes, summary.json, server logs, vLLM facts, decode probe, GPU memory every 5 s)
+comes back as a tarball to --out. Weights and vLLM's compile cache sit on the Volume `pb-hf-cache`.
+
+Handoff task 3 (BF16 vs NVFP4 Lightning) serves another checkpoint with PB_SMOKE_MODEL and PB_SMOKE_REVISION; first
+PB_SMOKE_LOAD_ONLY=1 with PB_GPU=B200 checks that vLLM loads it, answers, and how fast it decodes, with no TuFT or
+episode:
+
+    PB_GPU=B200 PB_SMOKE_LOAD_ONLY=1 PB_SMOKE_MODEL=nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 \
+      PB_SMOKE_REVISION=bee7596271d1495f6992ae224aefde4410e816b8 modal run --detach deploy/modal/eval_smoke.py
+
 No secret is sent: the models are public and TuFT gets a throwaway key.
 """
 
@@ -42,6 +51,9 @@ image = (
             "PB_SMOKE_EPISODES": os.environ.get("PB_SMOKE_EPISODES", "2"),
             "PB_SMOKE_CONCURRENCY": os.environ.get("PB_SMOKE_CONCURRENCY", "4"),
             "PB_SMOKE_MBS": os.environ.get("PB_SMOKE_MBS", ""),
+            "PB_SMOKE_MODEL": os.environ.get("PB_SMOKE_MODEL", ""),
+            "PB_SMOKE_REVISION": os.environ.get("PB_SMOKE_REVISION", ""),
+            "PB_SMOKE_LOAD_ONLY": os.environ.get("PB_SMOKE_LOAD_ONLY", "0"),
         }
     )
 )
@@ -92,7 +104,9 @@ def source_state() -> str:
 @app.local_entrypoint()
 def main(out: str = str(Path(tempfile.gettempdir()) / "posttrain-broker-modal")):
     started = datetime.datetime.now(datetime.UTC)
-    run = f"eval-smoke-{GPU.lower().replace(':', 'x')}-{started:%Y%m%dT%H%M%SZ}"
+    model = os.environ.get("PB_SMOKE_MODEL", "") or "bf16"
+    tag = model.rsplit("-", 1)[-1].lower() + ("-load" if os.environ.get("PB_SMOKE_LOAD_ONLY") == "1" else "")
+    run = f"eval-smoke-{GPU.lower().replace(':', 'x')}-{tag}-{started:%Y%m%dT%H%M%SZ}"
     print(f"run {run}: results also go to the Volume pb-hf-cache under runs/{run}")  # noqa: T201
     log, archive = smoke.remote(run)
     folder = Path(out) / run

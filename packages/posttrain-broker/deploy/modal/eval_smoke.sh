@@ -3,8 +3,10 @@
 # command deploy/judge/eval_node.sh with its TuFT server on GPU 1, as a judges' node would run them: by default 2
 # episodes each of st_kind and base_near (as one judge seed runs per setting), all 4 at once on the one TuFT server
 # (evaluate.py's default cap per server). PB_SMOKE_EPISODES, PB_SMOKE_CONCURRENCY and PB_SMOKE_MBS (TuFT's
-# micro_batch_size; unset keeps TuFT's default of 1) change that. Writes to /out:
-# vllm.log, gpu-memory.csv, eval/ (episodes, summary.json, tuft-*.log) and timings. Prints variable NAMES only.
+# micro_batch_size; unset keeps TuFT's default of 1) change that. PB_SMOKE_MODEL and PB_SMOKE_REVISION serve another
+# checkpoint (handoff task 3: the NVFP4 Lightning); PB_SMOKE_LOAD_ONLY=1 stops after vLLM is up, one prompt and the
+# decode probe, on one GPU. Writes to /out: vllm.log, vllm-facts.txt, decode.jsonl, gpu-memory.csv, eval/ (episodes,
+# summary.json, tuft-*.log) and timings. Prints variable NAMES only.
 set -u
 source /opt/pb-src/deploy/modal/cache_env.sh
 cache_sizes start
@@ -17,9 +19,45 @@ nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,nohea
 nvidia-smi --query-gpu=timestamp,index,memory.used,utilization.gpu --format=csv,noheader -l 5 > /out/gpu-memory.csv &
 SAMPLER=$!
 
-section "policy: serve_policy.sh on GPU 0"
-CUDA_VISIBLE_DEVICES=0 bash /opt/pb-src/deploy/judge/serve_policy.sh > /out/vllm.log 2>&1 &
+MODEL=${PB_SMOKE_MODEL:-} REVISION=${PB_SMOKE_REVISION:-}
+section "policy: serve_policy.sh on GPU 0 (${MODEL:-its default model}${REVISION:+ at $REVISION})"
+CUDA_VISIBLE_DEVICES=0 bash /opt/pb-src/deploy/judge/serve_policy.sh $MODEL $REVISION > /out/vllm.log 2>&1 &
 VLLM=$!
+
+vllm_facts() {  # what task 3 records from the vLLM log: load, memory, KV cache, quantization and kernel choices
+  grep -i -E "Model loading took|Loading weights took|GPU KV cache size|Maximum concurrency|kv_cache_dtype|KV cache dtype|quantization|nvfp4|fp4|modelopt|marlin|cutlass|flashinfer|humming|backend|torch.compile takes|Graph capturing finished|init engine|Application startup complete" \
+    /out/vllm.log | grep -v -i -E "deprecat" | cut -c1-400 | head -300 > /out/vllm-facts.txt
+  echo "vLLM facts ($(wc -l < /out/vllm-facts.txt) lines in vllm-facts.txt):"
+  grep -i -E "Model loading took|GPU KV cache size|kv_cache_dtype|fp4|moe.*backend|backend.*moe" /out/vllm-facts.txt | head -12
+}
+probe() {
+  section "decode probe"
+  python3 /opt/pb-src/deploy/modal/decode_probe.py --label "${MODEL:-default}" 2>&1 | tee -a /out/decode.jsonl
+}
+
+if [ "${PB_SMOKE_LOAD_ONLY:-0}" = 1 ]; then
+  section "load only: wait for vLLM, one prompt, decode probe"
+  s=$(t)
+  until curl -sf http://127.0.0.1:8000/v1/models > /dev/null; do
+    if ! kill -0 $VLLM 2>/dev/null; then echo "VLLM DIED after $(( $(t) - s )) s"; tail -40 /out/vllm.log; vllm_facts; exit 1; fi
+    [ $(( $(t) - s )) -gt 1800 ] && { echo "VLLM BOOT TIMEOUT"; tail -40 /out/vllm.log; exit 1; }
+    sleep 5
+  done
+  echo "VLLM_READY $(( $(t) - s )) s"
+  curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
+    -d '{"model":"lightning","messages":[{"role":"user","content":"What is 17 times 23? Answer with the number."}],"max_tokens":2048}' |
+    python3 -c "
+import json,sys; raw=sys.stdin.read()
+try: r=json.loads(raw); m=r['choices'][0]['message']; print('ANSWER', repr((m.get('content') or '')[-200:]), 'usage', r['usage'])
+except Exception: print('ANSWER FAILED', raw[-500:])"
+  vllm_facts
+  probe
+  echo "peak GPU memory (MiB): $(awk -F', ' '{gsub(/ MiB/,"",$3); if ($3>m) m=$3} END {print m}' /out/gpu-memory.csv)"
+  kill $SAMPLER $VLLM 2>/dev/null
+  cache_sizes end
+  echo "TOTAL $(( $(t) - START )) s"
+  exit 0
+fi
 
 EPISODES=${PB_SMOKE_EPISODES:-2} CONCURRENCY=${PB_SMOKE_CONCURRENCY:-4} MBS=${PB_SMOKE_MBS:-}
 section "eval: eval_node.sh, TuFT on GPU 1 (micro_batch_size ${MBS:-1}), ${PB_SMOKE_SETTINGS:-st_kind base_near}, $EPISODES each, $CONCURRENCY at a time"
@@ -33,8 +71,7 @@ echo "eval_node rc=${PIPESTATUS[0]} $(( $(t) - s )) s"
 
 section "timings"
 grep -m1 -E "Application startup complete|Uvicorn running" /out/vllm.log | head -1
-echo "vLLM log lines with load/compile times:"
-grep -E "Loading weights took|Model loading took|torch.compile takes|Graph capturing finished|init engine" /out/vllm.log | tail -6
+vllm_facts
 for r in /out/eval/*/result.json; do
   python3 -c "
 import json,sys; r=json.load(open(sys.argv[1])); u=r.get('usage',{}).get('used',{})
@@ -42,6 +79,7 @@ print(json.dumps({'episode': sys.argv[1].split('/')[-2], 'seconds': round(r.get(
   'uplift': r.get('uplift'), 'reward': r.get('reward'), 'optim_steps': u.get('optim_steps'), 'failure': (r.get('failure') or {}).get('kind')}))" "$r"
 done
 echo "peak GPU memory (MiB) per GPU: $(awk -F', ' '{gsub(/ MiB/,"",$3); if ($3>m[$2]) m[$2]=$3} END {for (g in m) printf "gpu%s=%s ", g, m[g]}' /out/gpu-memory.csv)"
+probe
 kill $SAMPLER $VLLM 2>/dev/null
 cache_sizes end
 echo "TOTAL $(( $(t) - START )) s"
