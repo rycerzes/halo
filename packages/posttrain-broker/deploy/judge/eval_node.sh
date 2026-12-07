@@ -4,11 +4,12 @@
 # separately (serve_policy.sh) and reached by URL:
 #   bash deploy/judge/eval_node.sh --policy-url http://<vllm>:8000/v1 --seed 0 --out /tmp/eval-seed0 \
 #       [--served-name lightning] [--tuft-gpus "1 2 3 4 5 6 7"] [--concurrency N] [--policy-wait SECONDS]
-#       [--dry-run] [-- evaluate.py args]
+#       [--tuft-micro-batch N] [--dry-run] [-- evaluate.py args]
 # It installs the pinned bubblewrap and three venvs (packages resolved as of PIN_DATE), starts one TuFT server per GPU
 # in --tuft-gpus (default: every visible GPU but 0, or GPU 0 alone on a one-GPU node), waits for them, and runs
 # evaluate.py against all of them, one episode per server at a time by default, once the policy answers (it may still
-# be loading: --policy-wait, default 1800 s). evaluate.py's preflight runs first;
+# be loading: --policy-wait, default 1800 s). --tuft-micro-batch sets TuFT's micro_batch_size (TuFT's default is 1:
+# one forward and backward pass per datum, run one after another). evaluate.py's preflight runs first;
 # its RESULT line is the last line printed. --dry-run prints the plan and starts nothing.
 set -euo pipefail
 PIN_DATE=2026-12-04T00:00:00Z
@@ -17,7 +18,7 @@ TUFT_VERSION=0.2.2
 BASE_MODEL=Qwen/Qwen3-0.6B
 PKG=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${PB_WORK:-/opt/pb}
-policy_url="" served_name=lightning seed="" out="" tuft_gpus="" concurrency="" policy_wait=1800 dry_run=0 extra=()
+policy_url="" served_name=lightning seed="" out="" tuft_gpus="" concurrency="" policy_wait=1800 micro_batch="" dry_run=0 extra=()
 while [ $# -gt 0 ]; do
   case $1 in
     --policy-url) policy_url=$2; shift 2 ;;
@@ -27,6 +28,7 @@ while [ $# -gt 0 ]; do
     --tuft-gpus) tuft_gpus=$2; shift 2 ;;
     --concurrency) concurrency=$2; shift 2 ;;
     --policy-wait) policy_wait=$2; shift 2 ;;
+    --tuft-micro-batch) micro_batch=$2; shift 2 ;;
     --dry-run) dry_run=1; shift ;;
     --) shift; extra=("$@"); break ;;
     *) echo "eval_node.sh: unknown argument $1" >&2; exit 64 ;;
@@ -50,7 +52,7 @@ evaluate=(python -m posttrain_broker.episode.evaluate --seed "$seed" --out "$out
   --sandbox-python "$WORK/sbx/bin/python" --hf-home "$WORK/hf" ${extra[@]+"${extra[@]}"})
 
 if [ "$dry_run" = 1 ]; then
-  echo "TuFT servers: ${#gpus[@]} (GPUs ${gpus[*]}) at ${urls[*]}"
+  echo "TuFT servers: ${#gpus[@]} (GPUs ${gpus[*]}) at ${urls[*]}; micro_batch_size ${micro_batch:-1 (TuFT default)}"
   echo "evaluate: ${evaluate[*]}"
   exit 0
 fi
@@ -78,7 +80,8 @@ trap 'kill ${pids[@]+"${pids[@]}"} 2>/dev/null || true' EXIT
 for i in "${!gpus[@]}"; do
   dir="$WORK/tuft-$i"
   mkdir -p "$dir/ckpt"
-  sed -e "s#@CKPT@#$dir/ckpt#" -e "s#@KEY@#$key#" -e "s#@MODEL@#$BASE_MODEL#g" "$PKG/deploy/judge/tuft_config.yaml" > "$dir/config.yaml"
+  sed -e "s#@CKPT@#$dir/ckpt#" -e "s#@KEY@#$key#" -e "s#@MODEL@#$BASE_MODEL#g" "$PKG/deploy/judge/tuft_config.yaml" |
+    awk -v mbs="$micro_batch" '{print} mbs != "" && /^    max_loras:/ {print "    micro_batch_size: " mbs}' > "$dir/config.yaml"
   CUDA_VISIBLE_DEVICES=${gpus[$i]} HF_HOME="$WORK/hf" "${clean[@]}" "$WORK/tuft/bin/python" -m tuft launch \
     --host 127.0.0.1 --port $((10610 + i)) --config "$dir/config.yaml" --checkpoint-dir "$dir/ckpt" \
     > "$out/tuft-$i.log" 2>&1 &

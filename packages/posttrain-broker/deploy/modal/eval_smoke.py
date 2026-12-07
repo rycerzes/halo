@@ -3,8 +3,8 @@
     PB_GPU=B200:2 modal run deploy/modal/eval_smoke.py [--out DIR]   # from packages/posttrain-broker
 
 GPU 0 serves the policy with deploy/judge/serve_policy.sh; deploy/judge/eval_node.sh then runs as the judges would,
-its one TuFT server on GPU 1, for one episode each of st_kind and base_near, two at a time (PB_SMOKE_SETTINGS picks
-other settings). The log streams to Modal and the output folder (episodes, summary.json, server logs, GPU memory
+its one TuFT server on GPU 1, for two episodes each of st_kind and base_near, all four at once (PB_SMOKE_SETTINGS,
+PB_SMOKE_EPISODES, PB_SMOKE_CONCURRENCY and PB_SMOKE_MBS, TuFT's micro_batch_size, change that). The log streams to Modal and the output folder (episodes, summary.json, server logs, GPU memory
 every 5 s) comes back as a tarball to --out. Weights and vLLM's compile cache sit on the Volume `pb-hf-cache`.
 No secret is sent: the models are public and TuFT gets a throwaway key.
 """
@@ -38,6 +38,9 @@ image = (
             "PB_COLD": os.environ.get("PB_COLD", "0"),
             "PB_IMAGE_TAG": IMAGE.rsplit(":", 1)[1],
             "PB_SMOKE_SETTINGS": os.environ.get("PB_SMOKE_SETTINGS", "st_kind base_near"),
+            "PB_SMOKE_EPISODES": os.environ.get("PB_SMOKE_EPISODES", "2"),
+            "PB_SMOKE_CONCURRENCY": os.environ.get("PB_SMOKE_CONCURRENCY", "4"),
+            "PB_SMOKE_MBS": os.environ.get("PB_SMOKE_MBS", ""),
         }
     )
 )
