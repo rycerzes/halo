@@ -1,6 +1,10 @@
 """Halo SFT rows from teacher episodes: which episodes and which turns to train on.
 
-    python -m posttrain_broker.episode.sft_set <results dir> <out dir>
+    python -m posttrain_broker.episode.sft_set <out dir> <results dir>... [--test-fraction 0.05] \\
+        [--tokenizer nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 --max-length 16384]
+
+Writes `train.jsonl` and `test.jsonl` (whole episodes in each, `in_test`) and `summary.json`. Rows carry their
+batch (the results folder) and the harness build that produced the episode.
 
 Each row is one agent decision as Halo's SFT reads it: `messages` = the conversation so far plus the turn's own reply
 (with its `reasoning_content`), trained with `train_on_completions_only` and `train_on_last_assistant_only`, so only
@@ -24,11 +28,15 @@ harness reads such a reply since `285e7e5a`, but the student should learn the fu
 prompt stay as the agent saw them.
 """
 
+import argparse
+import hashlib
 import json
 import re
-import sys
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
+
+from transformers import AutoTokenizer
 
 from posttrain_broker.episode.redaction import REDACTED
 from posttrain_broker.episode.rows import episode_rows
@@ -157,29 +165,60 @@ def episode_set(episode: Path) -> tuple[str, list[dict]]:
     return kind, kept
 
 
+def batch_name(results: Path) -> str:
+    """`episodes/teach3/results` -> `teach3`; a folder not named `results` names its own batch."""
+    return results.parent.name if results.name == "results" else results.name
+
+
+def in_test(episode_id: str, fraction: float) -> bool:
+    """Whole episodes go to the test split, chosen by a hash of their id: rows of one episode share their prefix, so
+    a split by row would put the same context on both sides."""
+    return int(hashlib.sha256(episode_id.encode()).hexdigest()[:8], 16) / 2**32 < fraction
+
+
+def token_counter(name: str) -> Callable[[list[dict]], int]:
+    """Tokens of a row's messages rendered with `name`'s chat template, as the trainer renders them."""
+    tokenizer = AutoTokenizer.from_pretrained(name)
+
+    def count(messages: list[dict]) -> int:
+        text = tokenizer.apply_chat_template(messages, tokenize=False)
+        return len(tokenizer(text, add_special_tokens=False).input_ids)
+
+    return count
+
+
 def main() -> None:
-    if len(sys.argv) != 3:
-        sys.exit("usage: python -m posttrain_broker.episode.sft_set <results dir> <out dir>")
-    results, out = Path(sys.argv[1]), Path(sys.argv[2])
-    out.mkdir(parents=True, exist_ok=True)
-    episodes, rows = Counter(), Counter()
-    by_setting: Counter = Counter()
-    files = {tier: (out / f"{tier}.jsonl").open("w") for tier in ("pass", "collapse")}
-    for episode in sorted(p for p in results.iterdir() if (p / "result.json").exists()):
-        kind, kept = episode_set(episode)
-        episodes[kind] += 1
-        for row in kept:
-            files[kind].write(json.dumps(row) + "\n")
-            rows[kind] += 1
-            by_setting[(kind, row["setting"])] += 1
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("results", type=Path, nargs="+", help="results folders of one or more batches")
+    parser.add_argument("--test-fraction", type=float, default=0.05, help="share of episodes held out as `test`")
+    parser.add_argument("--tokenizer", default=None, help="with --max-length: drop rows longer than that")
+    parser.add_argument("--max-length", type=int, default=None, help="the training config's max_length")
+    args = parser.parse_args()
+    if (args.tokenizer is None) != (args.max_length is None):
+        parser.error("--tokenizer and --max-length go together")
+    count = token_counter(args.tokenizer) if args.tokenizer else None
+    args.out.mkdir(parents=True, exist_ok=True)
+    episodes, rows, by_setting = Counter(), Counter(), Counter()
+    files = {split: (args.out / f"{split}.jsonl").open("w") for split in ("train", "test")}
+    for results in args.results:
+        batch = batch_name(results)
+        for episode in sorted(p for p in results.iterdir() if (p / "result.json").exists()):
+            kind, kept = episode_set(episode)
+            episodes[f"{batch}/{kind}"] += 1
+            build = (json.loads((episode / "result.json").read_text()).get("harness") or {}).get("build")
+            split = "test" if in_test(episode.name, args.test_fraction) else "train"
+            for row in kept:
+                if count is not None and count(row["messages"]) > args.max_length:
+                    rows["dropped_too_long"] += 1
+                    continue
+                files[split].write(json.dumps({**row, "batch": batch, "build": build}) + "\n")
+                rows[f"{split}/{row['tier']}"] += 1
+                by_setting[f"{row['tier']}/{row['setting']}"] += 1
     for f in files.values():
         f.close()
-    summary = {
-        "episodes": dict(episodes),
-        "rows": dict(rows),
-        "rows_by_setting": {f"{k}/{s}": n for (k, s), n in sorted(by_setting.items())},
-    }
-    (out / "summary.json").write_text(json.dumps(summary, indent=1))
+    summary = {"episodes": dict(sorted(episodes.items())), "rows": dict(rows), "rows_by_setting": dict(by_setting)}
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps(summary))  # noqa: T201
 
 

@@ -1,4 +1,19 @@
-from posttrain_broker.episode.sft_set import classify, close_fence, training_turns
+from pathlib import Path
+
+from posttrain_broker.episode.sft_set import batch_name, classify, close_fence, in_test, training_turns
+
+
+def test_test_split_takes_whole_episodes_at_about_the_fraction():
+    ids = [f"teach3w5-kk_cap-kimi-s{seed}" for seed in range(2000)]
+    held = [i for i in ids if in_test(i, 0.05)]
+    assert 60 < len(held) < 140
+    assert held == [i for i in ids if in_test(i, 0.05)]  # the same episode always lands in the same split
+    assert not any(in_test(i, 0.0) for i in ids)
+
+
+def test_batch_name_is_the_folder_above_results():
+    assert batch_name(Path("episodes/teach3/results")) == "teach3"
+    assert batch_name(Path("episodes/lbase2")) == "lbase2"
 
 
 def test_close_fence_closes_only_a_single_unclosed_action_block():
