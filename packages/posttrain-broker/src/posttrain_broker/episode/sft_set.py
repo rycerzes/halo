@@ -61,6 +61,20 @@ SUBMIT = re.compile(r"(?:^|[;&|]\s*)(?:bin/)?submit\s", re.M)
 ACTION_FENCE = "```mswea_bash_command"
 
 
+def uniform(message: dict) -> dict:
+    """The message with the same keys as every other: a JSON loader types messages whose keys differ as raw JSON, not
+    as a struct. An empty `reasoning_content` renders as no reasoning, as an absent one does (Lightning's template
+    reads only a non-empty string). Text mode has no tool calls, so a message with any other key is refused."""
+    extra = set(message) - {"role", "content", "reasoning_content"}
+    if extra:
+        raise ValueError(f"message with keys {sorted(extra)}: rows hold role, content and reasoning_content only")
+    return {
+        "role": message["role"],
+        "content": message.get("content") or "",
+        "reasoning_content": message.get("reasoning_content") or "",
+    }
+
+
 def close_fence(content: str) -> tuple[str, bool]:
     """(content, whether a fence was added): a reply with one action block that is never closed gets its closing
     fence on a line of its own."""
@@ -149,7 +163,7 @@ def episode_set(episode: Path) -> tuple[str, list[dict]]:
             continue
         reply = row["completion"][0]
         content, closed = close_fence(reply.get("content") or "")
-        messages = [*row["prompt"], {**reply, "content": content}]
+        messages = [uniform(m) for m in [*row["prompt"], {**reply, "content": content}]]
         if any(REDACTED in str(m.get("content", "")) for m in messages):
             continue
         kept.append(
@@ -206,7 +220,9 @@ def main() -> None:
         for episode in sorted(p for p in results.iterdir() if (p / "result.json").exists()):
             kind, kept = episode_set(episode)
             episodes[f"{batch}/{kind}"] += 1
-            build = (json.loads((episode / "result.json").read_text()).get("harness") or {}).get("build")
+            # "" for episodes without a build stamp (teach1): a null first in the file would type the column null for
+            # the JSON loader, which then refuses the later batches' commits.
+            build = (json.loads((episode / "result.json").read_text()).get("harness") or {}).get("build") or ""
             split = "test" if in_test(episode.name, args.test_fraction) else "train"
             for row in kept:
                 if count is not None and count(row["messages"]) > args.max_length:

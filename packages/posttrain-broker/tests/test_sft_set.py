@@ -1,6 +1,15 @@
 from pathlib import Path
 
-from posttrain_broker.episode.sft_set import batch_name, classify, close_fence, in_test, training_turns
+import pytest
+from posttrain_broker.episode.sft_set import batch_name, classify, close_fence, in_test, training_turns, uniform
+
+
+def test_uniform_gives_every_message_the_same_keys():
+    assert uniform({"role": "user", "content": "obs"}) == {"role": "user", "content": "obs", "reasoning_content": ""}
+    reply = {"role": "assistant", "content": "a", "reasoning_content": "think"}
+    assert uniform(reply) == reply
+    with pytest.raises(ValueError, match="tool_calls"):
+        uniform({"role": "assistant", "content": "", "tool_calls": []})
 
 
 def test_test_split_takes_whole_episodes_at_about_the_fraction():
