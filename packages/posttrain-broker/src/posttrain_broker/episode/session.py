@@ -147,7 +147,7 @@ class SessionConfig:
     control_cap: float = CONTROL_CAP
     dev_control: bool = False
     """`dev_eval` also reports the checkpoint's and the untrained model's accuracy on dev-split control items, so the
-    agent can see forgetting before it submits. Off by default: it changes the harness (TASK.md and dev_eval)."""
+    agent can see forgetting before it submits. `run.py` turns it on (its `--dev-control` default)."""
     command_timeout: int = 600
     budget: Budget = field(default_factory=Budget)
 

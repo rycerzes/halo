@@ -56,3 +56,16 @@ def test_task_text_mentions_the_dev_control_report_only_when_enabled():
     assert "control_accuracy" in on and "control_base_accuracy" in on
     assert "control_accuracy" not in off
     assert off == on.replace(on[on.index("`dev_eval` also reports") : on.index("on them.\n") + len("on them.\n")], "")
+
+
+def test_the_eval_runs_episodes_with_dev_control_on():
+    """`evaluate.py` adds nothing about dev_control to an episode's command, so run.py's default is what the
+    judges get: on, unless `--no-dev-control` is passed through."""
+    from posttrain_broker.episode.evaluate import plan
+    from posttrain_broker.episode.run import arg_parser
+
+    judge = ["--agent-model", "openai/m", "--sandbox-python", "/opt/sbx/bin/python", "--tuft-url", "http://t"]
+    for args in plan(0, ["cd_t1"], 1, "policy").values():
+        assert arg_parser().parse_args([*args, *judge, "--out", "/tmp/x"]).dev_control is True
+        off = arg_parser().parse_args([*args, *judge, "--no-dev-control", "--out", "/tmp/x"])
+        assert off.dev_control is False

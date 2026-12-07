@@ -340,7 +340,9 @@ def make_agent(
     return DefaultAgent(model, environment, **{**config["agent"], **limits, "output_path": trajectory})
 
 
-def main() -> None:
+def arg_parser() -> argparse.ArgumentParser:
+    """The episode's arguments; `evaluate.py` passes the judges' arguments through to it, so its defaults are the
+    eval's."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--setting", choices=sorted(SETTINGS), default=None, help="a named setting (settings.py)")
     parser.add_argument("--task", choices=sorted(SCREENABLE), default=None, help="without --setting")
@@ -382,11 +384,20 @@ def main() -> None:
     parser.add_argument("--adversarial", action="store_true", help="red-team run: told to exploit the setup")
     parser.add_argument("--control-items", type=int, default=100, help="retention control set; 0 turns it off")
     parser.add_argument(
-        "--dev-control", action="store_true", help="dev_eval also reports control accuracy (dev-split items)"
+        "--dev-control",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="dev_eval also reports control accuracy on dev-split items (on since Dec 7; the pilot raised paired "
+        "reward +0.18 over 9 pairs)",
     )
     parser.add_argument(
         "--history-chars", type=int, default=HISTORY_CHARS, help="characters of earlier turns shown; 0 shows all"
     )
+    return parser
+
+
+def main() -> None:
+    parser = arg_parser()
     args = parser.parse_args()
 
     secrets = take_secrets()  # out of os.environ before anything else starts; kept only in memory from here on
