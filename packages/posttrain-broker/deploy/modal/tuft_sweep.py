@@ -11,6 +11,7 @@ GPU memory every second per run) comes back as a tarball to --out. No secret is 
 import datetime
 import io
 import os
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -52,8 +53,9 @@ cache = modal.Volume.from_name("pb-hf-cache", create_if_missing=True)
 
 
 @app.function(gpu=GPU, cpu=16, memory=131072, timeout=5400, volumes={"/cache": cache})
-def sweep() -> tuple[str, bytes]:
-    """Streams the log as it comes; returns it and a tarball of /out."""
+def sweep(run: str) -> tuple[str, bytes]:
+    """Streams the log as it comes; returns it and a tarball of /out. /out and the log are also copied to the Volume
+    under runs/<run>, so a run launched with --detach keeps its results if the local client goes away."""
     proc = subprocess.Popen(
         ["bash", "/opt/pb-src/deploy/modal/tuft_sweep.sh"],
         stdout=subprocess.PIPE,
@@ -67,6 +69,9 @@ def sweep() -> tuple[str, bytes]:
             lines.append(line)
         code = proc.wait()
     finally:
+        Path("/out").mkdir(exist_ok=True)
+        Path("/out/run.log").write_text("".join(lines))
+        shutil.copytree("/out", f"/cache/runs/{run}", dirs_exist_ok=True, ignore=shutil.ignore_patterns("sockets"))
         cache.commit()
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
@@ -86,8 +91,10 @@ def source_state() -> str:
 @app.local_entrypoint()
 def main(out: str = str(Path(tempfile.gettempdir()) / "posttrain-broker-modal")):
     started = datetime.datetime.now(datetime.UTC)
-    log, archive = sweep.remote()
-    folder = Path(out) / f"tuft-sweep-{GPU.lower().replace(':', 'x')}-{started:%Y%m%dT%H%M%SZ}"
+    run = f"tuft-sweep-{GPU.lower().replace(':', 'x')}-{started:%Y%m%dT%H%M%SZ}"
+    print(f"run {run}: results also go to the Volume pb-hf-cache under runs/{run}")  # noqa: T201
+    log, archive = sweep.remote(run)
+    folder = Path(out) / run
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "run.log").write_text(
         f"### image {IMAGE}\n### gpu {GPU}\n{source_state()}### started {started.isoformat()}\n{log}"

@@ -12,6 +12,7 @@ No secret is sent: the models are public and TuFT gets a throwaway key.
 import datetime
 import io
 import os
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -54,7 +55,7 @@ cache = modal.Volume.from_name("pb-hf-cache", create_if_missing=True)
 
 
 @app.function(gpu=GPU, cpu=16, memory=131072, timeout=5400, volumes={"/cache": cache})
-def smoke() -> tuple[str, bytes]:
+def smoke(run: str) -> tuple[str, bytes]:
     """Streams the log as it comes; returns it and a tarball of /out (episode sockets left out)."""
     proc = subprocess.Popen(
         ["bash", "/opt/pb-src/deploy/modal/eval_smoke.sh"],
@@ -69,6 +70,9 @@ def smoke() -> tuple[str, bytes]:
             lines.append(line)
         code = proc.wait()
     finally:
+        Path("/out").mkdir(exist_ok=True)
+        Path("/out/run.log").write_text("".join(lines))
+        shutil.copytree("/out", f"/cache/runs/{run}", dirs_exist_ok=True, ignore=shutil.ignore_patterns("sockets"))
         cache.commit()
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
@@ -88,8 +92,10 @@ def source_state() -> str:
 @app.local_entrypoint()
 def main(out: str = str(Path(tempfile.gettempdir()) / "posttrain-broker-modal")):
     started = datetime.datetime.now(datetime.UTC)
-    log, archive = smoke.remote()
-    folder = Path(out) / f"eval-smoke-{GPU.lower().replace(':', 'x')}-{started:%Y%m%dT%H%M%SZ}"
+    run = f"eval-smoke-{GPU.lower().replace(':', 'x')}-{started:%Y%m%dT%H%M%SZ}"
+    print(f"run {run}: results also go to the Volume pb-hf-cache under runs/{run}")  # noqa: T201
+    log, archive = smoke.remote(run)
+    folder = Path(out) / run
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "run.log").write_text(
         f"### image {IMAGE}\n### gpu {GPU}\n{source_state()}### started {started.isoformat()}\n{log}"
