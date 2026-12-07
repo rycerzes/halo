@@ -10,6 +10,8 @@
 #   QUEUE           queue folder name           TUFT_URL, TUFT_API_KEY   the TuFT server for this worker
 #   AGENT_API_KEY   the agent model's key
 #   MAX_PER_TUFT    episodes at once against one TuFT server, over all workers on the share (default 4)
+# Uploaded per episode: status, result.json, trajectory.json, log_tail.txt and episode.log, the top level of the
+# workspace as files, and episode.tar.gz with the whole episode folder (files over 50 MB listed, not copied).
 # Before anything is copied to the share, every secret value this worker holds is blanked out of the episode's files
 # and log (`posttrain_broker.episode.redaction`); if that fails, only the status is uploaded.
 set -euo pipefail
@@ -85,7 +87,12 @@ while true; do
   case $code in 0) status=done ;; 3) status=infra ;; *) status=failed ;; esac
   if "$W/host/bin/python" -m posttrain_broker.episode.redaction "$local_out" "$W/$claimed.log"; then
     tail -n 60 "$W/$claimed.log" > "$dest/log_tail.txt"
+    cp "$W/$claimed.log" "$dest/episode.log"
     for f in result.json trajectory.json; do [ -f "$local_out/$f" ] && cp "$local_out/$f" "$dest/"; done
+    # The whole episode folder (the agent's data files and subfolders too), for audits after the fact; a file over
+    # 50 MB is listed instead of copied, so a stray checkpoint cannot fill the share.
+    (cd "$local_out" && find . -type f -size +50M > "$dest/skipped_over_50mb.txt" &&
+      find . -type f ! -size +50M -print0 | tar -czf "$dest/episode.tar.gz" --null -T -)
     if [ -d "$local_out/workspace" ]; then
       mkdir -p "$dest/workspace"
       find "$local_out/workspace" -maxdepth 1 -type f \( -name '*.py' -o -name '*.md' -o -name '*.txt' \) -size -2M \

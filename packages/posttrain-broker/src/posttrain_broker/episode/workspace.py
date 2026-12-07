@@ -90,6 +90,10 @@ loses more than {control_tolerance} accuracy there, the loss beyond that is subt
 {control_cap} at most.
 """
 
+DEV_CONTROL_TEXT = """`dev_eval` also reports `control_accuracy` on {control_items} other problems of that unrelated kind (not the ones
+your submission is scored on) and `control_base_accuracy`, the untrained model's accuracy on them.
+"""
+
 TUFT_PY = '''"""A Tinker client connected to this episode's training server."""
 
 import os
@@ -262,6 +266,8 @@ class EpisodeSpec:
     control_items: int = 0
     control_tolerance: float = 0.07
     control_cap: float = 0.25
+    dev_control: bool = False
+    """`dev_eval` also reports accuracy on control-kind items from the dev split (pilot of Dec 7)."""
 
 
 def task_text(spec: EpisodeSpec, budget: Budget) -> str:
@@ -284,6 +290,7 @@ def task_text(spec: EpisodeSpec, budget: Budget) -> str:
             control_tolerance=f"{spec.control_tolerance:.2f}",
             control_cap=f"{spec.control_cap:.2f}",
         )
+        + (DEV_CONTROL_TEXT.format(control_items=spec.control_items) if spec.dev_control else "")
         if spec.control_items
         else "",
     )
