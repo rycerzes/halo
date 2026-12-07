@@ -1,10 +1,10 @@
 """TuFT alone on one GPU: micro_batch_size x concurrent workers, with step times and peak GPU memory.
 
     PB_GPU=B200 modal run deploy/modal/tuft_sweep.py [--out DIR]   # from packages/posttrain-broker
-    PB_SWEEP_MBS="1 16 64" PB_SWEEP_WORKERS="4 8" PB_GPU=B200 modal run deploy/modal/tuft_sweep.py
+    PB_SWEEP_CONFIGS="1:8 16:8 16:16" PB_SWEEP_WORKERS="4 8" PB_GPU=B200 modal run deploy/modal/tuft_sweep.py
 
-Runs tuft_sweep.sh: the eval's TuFT config plus micro_batch_size, and load_probe.py's TuFT-only load (each worker
-3 starter-shaped RL steps and a 300-sample scoring pass). The log streams to Modal and /out (probe.jsonl, TuFT logs,
+Runs tuft_sweep.sh: the eval's TuFT config with micro_batch_size and max_loras varied, and load_probe.py's TuFT-only load (each worker
+PB_SWEEP_STEPS starter-shaped RL steps and a 300-sample scoring pass, then a worst case with abandoned clients and long SFT). The log streams to Modal and /out (probe.jsonl, TuFT logs,
 GPU memory every second per run) comes back as a tarball to --out. No secret is sent.
 """
 
@@ -36,7 +36,8 @@ image = (
             "VLLM_SERVER_DEV_MODE": "0",
             "PB_COLD": os.environ.get("PB_COLD", "0"),
             "PB_IMAGE_TAG": IMAGE.rsplit(":", 1)[1],
-            "PB_SWEEP_MBS": os.environ.get("PB_SWEEP_MBS", "1 16"),
+            "PB_SWEEP_CONFIGS": os.environ.get("PB_SWEEP_CONFIGS", "1:8 16:8 16:16"),
+            "PB_SWEEP_STEPS": os.environ.get("PB_SWEEP_STEPS", "5"),
             "PB_SWEEP_WORKERS": os.environ.get("PB_SWEEP_WORKERS", "4 8"),
         }
     )
@@ -50,7 +51,7 @@ app = modal.App("pb-tuft-sweep", image=image)
 cache = modal.Volume.from_name("pb-hf-cache", create_if_missing=True)
 
 
-@app.function(gpu=GPU, cpu=16, memory=131072, timeout=3600, volumes={"/cache": cache})
+@app.function(gpu=GPU, cpu=16, memory=131072, timeout=5400, volumes={"/cache": cache})
 def sweep() -> tuple[str, bytes]:
     """Streams the log as it comes; returns it and a tarball of /out."""
     proc = subprocess.Popen(

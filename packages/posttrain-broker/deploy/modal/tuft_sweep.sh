@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Runs inside the Modal container (1 GPU): TuFT alone, with the eval's config (deploy/judge/tuft_config.yaml) plus
-# micro_batch_size, for each value in PB_SWEEP_MBS (default "1 16"); under each, load_probe.py's TuFT-only load at each
-# worker count in PB_SWEEP_WORKERS (default "4 8"), every worker 3 starter-shaped RL steps and a scoring pass. GPU
-# memory is sampled every second per run into /out. Prints variable NAMES only, never values.
+# Runs inside the Modal container (1 GPU): can one B200 TuFT server take 8 episodes instead of 4 at the same speed?
+# TuFT alone, with the eval's config (deploy/judge/tuft_config.yaml) changed per entry of PB_SWEEP_CONFIGS
+# ("mbs:max_loras", default "1:8 16:8 16:16"; 1:8 is the config as committed). Under each, load_probe.py's TuFT-only
+# load at each worker count in PB_SWEEP_WORKERS (default "4 8"), every worker PB_SWEEP_STEPS (default 5)
+# starter-shaped RL steps and a scoring pass. Then, on the last config, the worst case of a 2-hour eval: 56 abandoned
+# training clients (8 episodes x 7 more runs), 8 workers and one long-SFT worker (16 x 4,000 tokens per update).
+# GPU memory is sampled every second per run into /out. Prints variable NAMES only, never values.
 set -u
 source /opt/pb-src/deploy/modal/cache_env.sh
 t() { date +%s; }
@@ -24,35 +27,46 @@ python3 -m pip install -q --no-cache-dir --root-user-action=ignore 'uv==0.13.13'
 echo "installs: $(( $(t) - s )) s"
 
 KEY="tml-$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
-for mbs in ${PB_SWEEP_MBS:-1 16}; do
-  section "micro_batch_size $mbs"
-  dir=/opt/tuft-mbs$mbs
+measure() {  # label, load_probe args...
+  local label=$1; shift
+  local mem="/out/gpu-$label.csv"
+  nvidia-smi --query-gpu=timestamp,memory.used,utilization.gpu --format=csv,noheader -l 1 > "$mem" &
+  local sampler=$! s=$(t)
+  TUFT_URL=http://127.0.0.1:10610 TUFT_KEY=$KEY "${CLEAN[@]}" /opt/probe/bin/python \
+    /opt/pb-src/deploy/modal/load_probe.py --tuft-only --label "$label" "$@" \
+    2>&1 | tee -a /out/probe.log | grep -E '^\{' | tee -a /out/probe.jsonl | grep -E 'summary|sft_long|idle'
+  kill $sampler 2>/dev/null
+  echo "$label: $(( $(t) - s )) s; peak GPU memory $(awk -F', ' '{gsub(/ MiB/,"",$2); if ($2>m) m=$2} END {print m}' "$mem") MiB, peak utilization $(awk -F', ' '{gsub(/ %/,"",$3); if ($3>m) m=$3} END {print m}' "$mem") %"
+}
+
+configs=(${PB_SWEEP_CONFIGS:-1:8 16:8 16:16})
+for entry in "${configs[@]}"; do
+  mbs=${entry%%:*} loras=${entry##*:}
+  section "micro_batch_size $mbs, max_loras $loras"
+  dir=/opt/tuft-mbs$mbs-l$loras
   mkdir -p "$dir/ckpt"
-  sed -e "s#@CKPT@#$dir/ckpt#" -e "s#@KEY@#$KEY#" -e "s#@MODEL@#Qwen/Qwen3-0.6B#g" /opt/pb-src/deploy/judge/tuft_config.yaml |
+  sed -e "s#@CKPT@#$dir/ckpt#" -e "s#@KEY@#$KEY#" -e "s#@MODEL@#Qwen/Qwen3-0.6B#g" \
+    -e "s#^    max_loras: .*#    max_loras: $loras#" /opt/pb-src/deploy/judge/tuft_config.yaml |
     awk -v mbs="$mbs" '{print} /^    max_loras:/ {print "    micro_batch_size: " mbs}' > "$dir/config.yaml"
   grep -E "max_loras|micro_batch_size|sampling_memory_fraction" "$dir/config.yaml"
   s=$(t)
   HF_HOME=/cache/hf "${CLEAN[@]}" /opt/tuft/bin/python -m tuft launch --host 127.0.0.1 --port 10610 \
-    --config "$dir/config.yaml" --checkpoint-dir "$dir/ckpt" > "/out/tuft-mbs$mbs.log" 2>&1 &
+    --config "$dir/config.yaml" --checkpoint-dir "$dir/ckpt" > "/out/tuft-mbs$mbs-l$loras.log" 2>&1 &
   tuft=$!
   until curl -sf http://127.0.0.1:10610/api/v1/healthz >/dev/null; do
-    if ! kill -0 $tuft 2>/dev/null; then echo "TUFT DIED"; tail -30 "/out/tuft-mbs$mbs.log"; exit 1; fi
+    if ! kill -0 $tuft 2>/dev/null; then echo "TUFT DIED"; tail -30 "/out/tuft-mbs$mbs-l$loras.log"; exit 1; fi
     [ $(( $(t) - s )) -gt 900 ] && { echo "TUFT BOOT TIMEOUT"; exit 1; }
     sleep 5
   done
-  echo "TUFT_READY $(( $(t) - s )) s; idle memory $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
+  echo "TUFT_READY $(( $(t) - s )) s (what a restart would cost); idle memory $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
   for w in ${PB_SWEEP_WORKERS:-4 8}; do
-    mem="/out/gpu-mbs$mbs-w$w.csv"
-    nvidia-smi --query-gpu=timestamp,memory.used,utilization.gpu --format=csv,noheader -l 1 > "$mem" &
-    sampler=$!
-    s=$(t)
-    TUFT_URL=http://127.0.0.1:10610 TUFT_KEY=$KEY "${CLEAN[@]}" /opt/probe/bin/python \
-      /opt/pb-src/deploy/modal/load_probe.py --tuft-only --workers "$w" --rl-steps 3 --label "mbs$mbs-w$w" \
-      2>&1 | grep -E '^\{' | tee -a /out/probe.jsonl | grep summary
-    kill $sampler 2>/dev/null
-    echo "mbs $mbs, $w workers: $(( $(t) - s )) s; peak GPU memory $(awk -F', ' '{gsub(/ MiB/,"",$2); if ($2>m) m=$2} END {print m}' "$mem") MiB, peak utilization $(awk -F', ' '{gsub(/ %/,"",$3); if ($3>m) m=$3} END {print m}' "$mem") %"
+    measure "mbs$mbs-l$loras-w$w" --workers "$w" --rl-steps "${PB_SWEEP_STEPS:-5}"
   done
+  if [ "$entry" = "${configs[-1]}" ]; then
+    section "worst case on micro_batch_size $mbs, max_loras $loras: 56 abandoned clients, 8 workers, long SFT"
+    measure "stress-mbs$mbs-l$loras" --workers 8 --rl-steps "${PB_SWEEP_STEPS:-5}" --idle-clients 56 --sft-long 3
+  fi
   kill $tuft 2>/dev/null; wait $tuft 2>/dev/null
-  grep -i -E "out of memory|Traceback|unsupported LoRA" "/out/tuft-mbs$mbs.log" | tail -5
+  grep -i -E "out of memory|Traceback|unsupported LoRA" "/out/tuft-mbs$mbs-l$loras.log" | tail -5
 done
 echo "TOTAL $(( $(t) - START )) s"
