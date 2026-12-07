@@ -151,3 +151,25 @@ def test_leasing_fails_loudly_when_every_server_is_quarantined():
     servers.quarantine("http://tuft-a")
     with pytest.raises(RuntimeError, match="every TuFT server"), servers.lease():
         pass
+
+
+def test_a_poisoned_only_server_fails_its_episodes_without_crashing_the_eval(tmp_path, monkeypatch):
+    """One TuFT server (the 2-GPU layout): after it refuses an adapter, the rerun and every later episode can't lease
+    a server. Each is an infra failure, not an exception, so evaluate.py still writes its RESULT line."""
+    runs = []
+
+    def run(command, **_):
+        out = Path(command[command.index("--out") + 1])
+        out.mkdir(parents=True)
+        runs.append(out.name)
+        error = "Worker failed with error 'model.layers.0.mlp.down_proj.lora_A.x.weight is unsupported LoRA weight'"
+        (out / "result.json").write_text(json.dumps({"failure": {"kind": "infra", "error": error}}))
+        return SimpleNamespace(returncode=INFRA_EXIT)
+
+    monkeypatch.setattr(evaluate.subprocess, "run", run)
+    servers = evaluate.TuftPool(["http://tuft-a"], max_per_server=4)
+    first = evaluate.run_episode(tmp_path / "eval-kk_shift-policy-s1", [], [], servers)
+    later = evaluate.run_episode(tmp_path / "eval-kk_shift-policy-s2", [], [], servers)
+    assert first == (INFRA_EXIT, ["http://tuft-a"]) and later == (INFRA_EXIT, [])
+    assert runs == ["eval-kk_shift-policy-s1"]
+    assert "every TuFT server is quarantined" in (tmp_path / "eval-kk_shift-policy-s2.log").read_text()

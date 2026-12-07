@@ -59,11 +59,15 @@ POISONED_SERVER = "unsupported LoRA weight"
 load on that server failed too, until it was redeployed (4 episodes on that server, 0 on the other)."""
 
 
+class NoTuftServer(RuntimeError):
+    """Every TuFT server is quarantined: no episode can run."""
+
+
 class TuftPool:
     """The TuFT servers and the episodes each one holds. An episode leases the least busy server that has room
     (fewer than `max_per_server` episodes) for its whole life, scoring included, since its checkpoints live on that
     server; a rerun leases again. With at most as many episodes at once as servers, no server ever holds two. A
-    quarantined server is leased no more; with every server quarantined, leasing raises."""
+    quarantined server is leased no more; with every server quarantined, leasing raises NoTuftServer."""
 
     def __init__(self, urls: list[str], max_per_server: int):
         self.urls = list(urls)
@@ -87,7 +91,7 @@ class TuftPool:
 
             self._free.wait_for(lambda: not usable() or min(self.held[u] for u in usable()) < self.max_per_server)
             if not usable():
-                raise RuntimeError(f"every TuFT server is quarantined: {self.quarantined}")
+                raise NoTuftServer(f"every TuFT server is quarantined: {self.quarantined}")
             url = min(usable(), key=lambda u: self.held[u])
             self.held[url] += 1
         try:
@@ -111,16 +115,23 @@ def run_episode(
 ) -> tuple[int, list[str]]:
     """Run one episode in a subprocess on a leased TuFT server; rerun it once, on any free server, if its services
     failed. A server that refused to load the episode's adapter (`POISONED_SERVER`) is quarantined first, so the rerun
-    and every later episode go elsewhere. Returns the last exit code and the server of each attempt."""
+    and every later episode go elsewhere. With every server quarantined the episode is an infra failure and is not
+    run, so the eval still ends with its RESULT line. Returns the last exit code and the server of each attempt."""
     code, used = 0, []
+    log_path = folder.parent / f"{folder.name}.log"
     for attempt in range(attempts):
         out = folder if attempt == 0 else folder.with_name(f"{folder.name}.retry{attempt}")
-        with servers.lease() as url:
-            used.append(url)
-            command = [sys.executable, "-m", "posttrain_broker.episode.run", *args, *passthrough]
-            command += ["--tuft-url", url, "--out", str(out)]
-            with (folder.parent / f"{folder.name}.log").open("a") as log:
-                code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False).returncode
+        try:
+            with servers.lease() as url:
+                used.append(url)
+                command = [sys.executable, "-m", "posttrain_broker.episode.run", *args, *passthrough]
+                command += ["--tuft-url", url, "--out", str(out)]
+                with log_path.open("a") as log:
+                    code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False).returncode
+        except NoTuftServer as error:
+            with log_path.open("a") as log:
+                log.write(f"not run: {error}\n")
+            return INFRA_EXIT, used
         if code == INFRA_EXIT and POISONED_SERVER in failure_text(out):
             servers.quarantine(url)
         if code != INFRA_EXIT:
