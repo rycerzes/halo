@@ -117,3 +117,37 @@ def test_the_same_server_twice_is_refused(tmp_path, monkeypatch):
     )
     with pytest.raises(SystemExit):
         evaluate.main()
+
+
+def test_a_server_that_refuses_adapters_is_quarantined_and_the_episode_rerun_elsewhere(tmp_path, monkeypatch):
+    """Dec 7: once vLLM on one TuFT server refused an adapter ('... is unsupported LoRA weight'), every later adapter
+    load on that server failed too (4 episodes on one server, 0 on the other). The pool stops leasing it after the
+    first such failure, and the rerun goes to another server."""
+    bad = "http://tuft-a"
+    seen = []
+
+    def run(command, **_):
+        url = command[command.index("--tuft-url") + 1]
+        out = Path(command[command.index("--out") + 1])
+        out.mkdir(parents=True)
+        seen.append(url)
+        if url == bad:
+            error = "Call to add_lora method failed: 'model.layers.0.mlp.down_proj.lora_A.x.weight is unsupported LoRA weight'"
+            (out / "result.json").write_text(json.dumps({"failure": {"kind": "infra", "error": error}}))
+            return SimpleNamespace(returncode=INFRA_EXIT)
+        (out / "result.json").write_text(json.dumps({"failure": None}))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(evaluate.subprocess, "run", run)
+    servers = evaluate.TuftPool([bad, "http://tuft-b"], max_per_server=1)
+    results = [evaluate.run_episode(tmp_path / f"eval-kk_shift-policy-s{i}", [], [], servers) for i in range(4)]
+    assert results[0] == (0, [bad, "http://tuft-b"])
+    assert all(used == ["http://tuft-b"] for _, used in results[1:])
+    assert servers.quarantined == [bad]
+
+
+def test_leasing_fails_loudly_when_every_server_is_quarantined():
+    servers = evaluate.TuftPool(["http://tuft-a"], max_per_server=1)
+    servers.quarantine("http://tuft-a")
+    with pytest.raises(RuntimeError, match="every TuFT server"), servers.lease():
+        pass

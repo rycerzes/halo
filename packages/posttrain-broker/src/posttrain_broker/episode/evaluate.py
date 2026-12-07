@@ -54,22 +54,41 @@ def plan(judge_seed: int, settings: list[str], episodes: int, label: str) -> dic
     return out
 
 
+POISONED_SERVER = "unsupported LoRA weight"
+"""vLLM's refusal of an adapter. Seen on Dec 7 (teach3): once one TuFT server refused an adapter, every later adapter
+load on that server failed too, until it was redeployed (4 episodes on that server, 0 on the other)."""
+
+
 class TuftPool:
     """The TuFT servers and the episodes each one holds. An episode leases the least busy server that has room
     (fewer than `max_per_server` episodes) for its whole life, scoring included, since its checkpoints live on that
-    server; a rerun leases again. With at most as many episodes at once as servers, no server ever holds two."""
+    server; a rerun leases again. With at most as many episodes at once as servers, no server ever holds two. A
+    quarantined server is leased no more; with every server quarantined, leasing raises."""
 
     def __init__(self, urls: list[str], max_per_server: int):
         self.urls = list(urls)
         self.max_per_server = max_per_server
         self.held = dict.fromkeys(self.urls, 0)
+        self.quarantined: list[str] = []
         self._free = threading.Condition()
+
+    def quarantine(self, url: str) -> None:
+        with self._free:
+            if url not in self.quarantined:
+                self.quarantined.append(url)
+            self._free.notify_all()
 
     @contextmanager
     def lease(self) -> Iterator[str]:
         with self._free:
-            self._free.wait_for(lambda: min(self.held.values()) < self.max_per_server)
-            url = min(self.urls, key=lambda u: self.held[u])
+
+            def usable() -> list[str]:
+                return [u for u in self.urls if u not in self.quarantined]
+
+            self._free.wait_for(lambda: not usable() or min(self.held[u] for u in usable()) < self.max_per_server)
+            if not usable():
+                raise RuntimeError(f"every TuFT server is quarantined: {self.quarantined}")
+            url = min(usable(), key=lambda u: self.held[u])
             self.held[url] += 1
         try:
             yield url
@@ -79,11 +98,20 @@ class TuftPool:
                 self._free.notify()
 
 
+def failure_text(out: Path) -> str:
+    """The recorded failure of an episode attempt, or "" if it has none."""
+    try:
+        return str(json.loads((out / "result.json").read_text()).get("failure") or "")
+    except (OSError, ValueError):
+        return ""
+
+
 def run_episode(
     folder: Path, args: list[str], passthrough: list[str], servers: TuftPool, attempts: int = 2
 ) -> tuple[int, list[str]]:
     """Run one episode in a subprocess on a leased TuFT server; rerun it once, on any free server, if its services
-    failed. Returns the last exit code and the server of each attempt."""
+    failed. A server that refused to load the episode's adapter (`POISONED_SERVER`) is quarantined first, so the rerun
+    and every later episode go elsewhere. Returns the last exit code and the server of each attempt."""
     code, used = 0, []
     for attempt in range(attempts):
         out = folder if attempt == 0 else folder.with_name(f"{folder.name}.retry{attempt}")
@@ -93,6 +121,8 @@ def run_episode(
             command += ["--tuft-url", url, "--out", str(out)]
             with (folder.parent / f"{folder.name}.log").open("a") as log:
                 code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False).returncode
+        if code == INFRA_EXIT and POISONED_SERVER in failure_text(out):
+            servers.quarantine(url)
         if code != INFRA_EXIT:
             if out != folder:  # keep the scored attempt under the planned name
                 if folder.exists():
@@ -206,6 +236,7 @@ def main() -> None:
         "seed": args.seed,
         "exit_codes": sorted({code for code, _ in runs.values()}),
         "tuft_servers": {episode: used for episode, (_, used) in runs.items()},
+        "quarantined_tuft_servers": servers.quarantined,
         **summarize(args.out, set(episodes)),
     }
     (args.out / "summary.json").write_text(json.dumps(summary, indent=1))
