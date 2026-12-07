@@ -221,7 +221,10 @@ def tuft_load(workers: int, rl_steps: int, label: str, idle: int = 0, sft_long: 
         long = pool.submit(sft_long_worker, sft_long, 7) if sft_long else None
         rows = list(pool.map(lambda i: tuft_worker(f"{label}-w{i}", rl_steps, 200 + i), range(workers)))
         if long is not None:
-            emit(phase=f"{label}_sft_long", **long.result())
+            try:
+                emit(phase=f"{label}_sft_long", ok=True, **long.result())
+            except Exception as error:  # an out-of-memory on the server fails only that request
+                emit(phase=f"{label}_sft_long", ok=False, error=str(error)[-300:])
     wall = time.monotonic() - t
     for i, row in enumerate(rows):
         emit(phase=f"{label}_worker", worker=i, **row)

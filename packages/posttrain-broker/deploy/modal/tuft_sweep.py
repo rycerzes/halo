@@ -39,6 +39,7 @@ image = (
             "PB_IMAGE_TAG": IMAGE.rsplit(":", 1)[1],
             "PB_SWEEP_CONFIGS": os.environ.get("PB_SWEEP_CONFIGS", "1:8 16:8 16:16"),
             "PB_SWEEP_STEPS": os.environ.get("PB_SWEEP_STEPS", "5"),
+            "PB_SWEEP_STRESS_ALL": os.environ.get("PB_SWEEP_STRESS_ALL", "0"),
             "PB_SWEEP_WORKERS": os.environ.get("PB_SWEEP_WORKERS", "4 8"),
         }
     )
