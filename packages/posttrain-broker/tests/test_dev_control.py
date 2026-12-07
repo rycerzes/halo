@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 
 from posttrain_broker.episode.broker import Budget
+from posttrain_broker.episode.evaluate import plan
+from posttrain_broker.episode.run import arg_parser
 from posttrain_broker.episode.session import EpisodeSession, SessionConfig
 from posttrain_broker.episode.workspace import EpisodeSpec, task_text
 from posttrain_broker.tasks import SCREENABLE
@@ -61,9 +63,6 @@ def test_task_text_mentions_the_dev_control_report_only_when_enabled():
 def test_the_eval_runs_episodes_with_dev_control_on():
     """`evaluate.py` adds nothing about dev_control to an episode's command, so run.py's default is what the
     judges get: on, unless `--no-dev-control` is passed through."""
-    from posttrain_broker.episode.evaluate import plan
-    from posttrain_broker.episode.run import arg_parser
-
     judge = ["--agent-model", "openai/m", "--sandbox-python", "/opt/sbx/bin/python", "--tuft-url", "http://t"]
     for args in plan(0, ["cd_t1"], 1, "policy").values():
         assert arg_parser().parse_args([*args, *judge, "--out", "/tmp/x"]).dev_control is True
