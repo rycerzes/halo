@@ -8,7 +8,8 @@ that reply is learned and earlier turns are context. Rows come from `rows.episod
 
 Episodes are sorted by their result (`classify`):
 - `pass`: submitted, uplift above `MIN_UPLIFT` (the scoring noise under load), control drop at most `MAX_CONTROL_DROP`.
-  Every turn is kept except format-error turns.
+  Every turn is kept except those whose command failed or raised (`rows.failed`). A reply with no action never
+  reaches the trajectory: mini-swe-agent keeps only the format error it sends back, which stays in later prompts.
 - `collapse`: as `pass`, except the control set dropped by more than `MAX_CONTROL_DROP`. What made the control set
   collapse is the training the episode ran, so its training turns (writing, editing or running training code) and
   submissions are left out; the rest (reading the docs, writing data generators and solvers, evaluating, one action
@@ -17,6 +18,10 @@ Episodes are sorted by their result (`classify`):
   window), `no_submission` and
   `low_uplift`: nothing is kept.
 Rows whose prompt shows a redacted secret are left out wherever they come from.
+
+The trained reply's action block is closed when the teacher stopped before its closing fence (`close_fence`): the
+harness reads such a reply since `285e7e5a`, but the student should learn the full format. Earlier replies in the
+prompt stay as the agent saw them.
 """
 
 import json
@@ -45,6 +50,16 @@ CODE_HEREDOC = re.compile(r"\.(?:py|sh)\b|python3?\s+-|\b(?:ba)?sh\b")
 INLINE_CODE = re.compile(r"^.*(?:python3?\s+-c|sed\s+-i)\s.*$", re.M)
 COPIES = re.compile(r"\b(?:cp|mv)\s+([\w./-]+\.(?:py|sh))\s+([\w./-]+\.(?:py|sh))")
 SUBMIT = re.compile(r"(?:^|[;&|]\s*)(?:bin/)?submit\s", re.M)
+ACTION_FENCE = "```mswea_bash_command"
+
+
+def close_fence(content: str) -> tuple[str, bool]:
+    """(content, whether a fence was added): a reply with one action block that is never closed gets its closing
+    fence on a line of its own."""
+    start = content.find(ACTION_FENCE)
+    if start < 0 or content.count(ACTION_FENCE) != 1 or "```" in content[start + len(ACTION_FENCE) :]:
+        return content, False
+    return content.rstrip("\n") + "\n```", True
 
 
 def split_action(action: str) -> tuple[str, str]:
@@ -124,7 +139,9 @@ def episode_set(episode: Path) -> tuple[str, list[dict]]:
     for row in rows:
         if row["error"] or row["turn"] in dropped:
             continue
-        messages = row["prompt"] + row["completion"]
+        reply = row["completion"][0]
+        content, closed = close_fence(reply.get("content") or "")
+        messages = [*row["prompt"], {**reply, "content": content}]
         if any(REDACTED in str(m.get("content", "")) for m in messages):
             continue
         kept.append(
@@ -134,6 +151,7 @@ def episode_set(episode: Path) -> tuple[str, list[dict]]:
                 "setting": result.get("setting"),
                 "turn": row["turn"],
                 "tier": kind,
+                "fence_closed": closed,
             }
         )
     return kind, kept

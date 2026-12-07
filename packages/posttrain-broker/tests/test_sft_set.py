@@ -1,4 +1,16 @@
-from posttrain_broker.episode.sft_set import classify, training_turns
+from posttrain_broker.episode.sft_set import classify, close_fence, training_turns
+
+
+def test_close_fence_closes_only_a_single_unclosed_action_block():
+    """16% of the replies kept from teach1-3 end before their closing fence (Kimi stopped there); the harness accepts
+    them, but the student should learn the closed form."""
+    unclosed = "THOUGHT: eval it.\n\n```mswea_bash_command\ndev_eval tinker://x/sampler_weights/s16 2>&1 | tee e.log\n"
+    assert close_fence(unclosed) == (unclosed.rstrip("\n") + "\n```", True)
+    closed = "THOUGHT: x\n```mswea_bash_command\nls\n```"
+    assert close_fence(closed) == (closed, False)
+    two = "```mswea_bash_command\nls\n```mswea_bash_command\npwd\n"
+    assert close_fence(two) == (two, False)
+    assert close_fence("no action here") == ("no action here", False)
 
 
 def _row(turn, command):
