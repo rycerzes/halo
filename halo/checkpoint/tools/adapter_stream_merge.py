@@ -19,7 +19,6 @@ from huggingface_hub.errors import StrictDataclassError
 from peft import LoraConfig
 from peft.tuners.lora.layer import Linear as LoraLinear
 from peft.utils.other import get_pattern_key
-from transformers.core_model_loading import WeightConverter, WeightRenaming, rename_source_key
 
 from halo.checkpoint.adapters import (
     EXPERT_LORA_CONFIG_KEY,
@@ -38,7 +37,7 @@ from halo.checkpoint.format import (
     ROUTER_BALANCING_BIASES_FILE,
     TRAINING_PROVENANCE_FILE,
 )
-from halo.checkpoint.hub_layout import CheckpointNamespace, reversed_export_transforms
+from halo.checkpoint.hub_layout import CheckpointNamespace, build_hub_key_respeller
 from halo.checkpoint.reading import (
     StreamingCheckpointReader,
     checkpoint_shard_files,
@@ -120,7 +119,7 @@ class _ExpertLayer:
     spec: MoEFamilySpec
     scaling: float
     halves: dict[str, dict[str, torch.Tensor]]
-    hub_name: Callable[[str], str]
+    hub_name: Callable[[str], str | None]
     hub_shapes: dict[str, tuple[int, ...]] = field(default_factory=dict)
     pending: set[str] = field(default_factory=set)
     deltas: dict[str, torch.Tensor] | None = None
@@ -142,7 +141,10 @@ class _ExpertLayer:
         }
         layout = self.spec.expert_layout
         hub = to_hub_expert_tensors(layout, _with_zero_partners(layout, banks), device="meta" if meta else "cpu")
-        return {self.hub_name(f"{self.name}.{self.spec.to_hub_key(key)}"): tensor for key, tensor in hub.items()}
+        live = {f"{self.name}.{self.spec.to_hub_key(key)}": tensor for key, tensor in hub.items()}
+        # A name only a revert of its whole group writes keeps its module-tree spelling, which the base stores under no
+        # key of its own, so the plan refuses it by name.
+        return {self.hub_name(name) or name: tensor for name, tensor in live.items()}
 
     def fold(self, base: torch.Tensor, key: str) -> torch.Tensor:
         if self.deltas is None:
@@ -362,7 +364,7 @@ def _expert_layers(
     config: dict,
     spec: MoEFamilySpec | None,
     base_dir: str,
-    hub_name: Callable[[str], str],
+    hub_name: Callable[[str], str | None],
 ) -> dict[str, _ExpertLayer]:
     """The expert layers by the hub keys they rewrite, under the base's family layout and the key a save writes each
     under (``hub_name``)."""
@@ -396,22 +398,7 @@ class _LiveNames(NamedTuple):
 
     stored: dict[str, str]
     tied: frozenset[str]
-    hub_name: Callable[[str], str]
-
-
-def _hub_name_resolver(conversions: Collection[WeightRenaming | WeightConverter]) -> Callable[[str], str]:
-    """A module-tree tensor name → the key the gathered save writes it under, reverting ``conversions`` (the base's
-    export conversions) one key at a time. A name a reverse converter joins with others keeps its module-tree
-    spelling, which the base stores under no key of its own, so the merge refuses it by name."""
-    if not conversions:
-        return lambda name: name
-    renamings, converters = reversed_export_transforms(list(conversions))
-
-    def hub_name(name: str) -> str:
-        renamed, claimed_by = rename_source_key(name, renamings, converters, reverse=True)
-        return name if claimed_by is not None else renamed
-
-    return hub_name
+    hub_name: Callable[[str], str | None]
 
 
 def _stored_tensors_equal(base_dir: str, first: str, second: str) -> bool:
@@ -482,12 +469,12 @@ def _live_names(
                 f"target is stored under; {remedy}."
             ) from e
         logger.warning(f"{e} The base stores every tensor the adapter rewrites under its module path; folding there.")
-        return _LiveNames({key: key for key in base_keys}, frozenset(), _hub_name_resolver(()))
+        return _LiveNames({key: key for key in base_keys}, frozenset(), build_hub_key_respeller([]))
     namespace = CheckpointNamespace.of(shell)
     plan = build_key_plan(base_keys, shell.state_dict(), namespace.conversions, namespace.base_model_prefix)
     stored = plan.live_renames()
     tied = _tied_names(shell, stored, base_dir, required) if declares_tie else frozenset()
-    return _LiveNames(stored, tied, _hub_name_resolver(namespace.export_conversions))
+    return _LiveNames(stored, tied, build_hub_key_respeller(list(namespace.export_conversions)))
 
 
 def _read_balancing_sidecar(adapter_dir: str) -> dict[str, torch.Tensor]:
@@ -574,7 +561,7 @@ def _plan_merge(adapter_dir: str, config: dict, base_dir: str, trust_remote_code
     stored, tied, hub_name = (
         _live_names(base_dir, base_shapes, by_live_name, trust_remote_code, remedy)
         if by_live_name or sidecar or experts
-        else _LiveNames({}, frozenset(), _hub_name_resolver(()))
+        else _LiveNames({}, frozenset(), build_hub_key_respeller([]))
     )
     layers = _expert_layers(experts, config, spec, base_dir, hub_name)
     by_key = {key: layer for layer in layers.values() for key in layer.hub_shapes}
