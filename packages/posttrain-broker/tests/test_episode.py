@@ -24,10 +24,12 @@ from posttrain_broker.episode.run import (
     NAIVE_SFT,
     KeyFromEnvTextModel,
     agent_endpoint,
+    arg_parser,
     episode_setting,
     failure_kind,
     finish_failed,
     make_agent,
+    session_headers,
     token_usage,
 )
 from posttrain_broker.episode.sandbox import (
@@ -591,6 +593,41 @@ def test_the_completion_cap_reaches_the_model_request(tmp_path):
     uncapped = make_agent("openai/m", "http://x/v1", _Env(), tmp_path / "u.json", {})
     assert capped.model.config.model_kwargs["max_tokens"] == 16384
     assert "max_tokens" not in uncapped.model.config.model_kwargs
+
+
+def test_extra_body_and_headers_reach_the_model_request_only_when_given(tmp_path):
+    class _Env:
+        def get_template_vars(self, **kwargs):
+            return kwargs
+
+        def serialize(self):
+            return {}
+
+    body, headers = {"reasoning_effort": "high", "top_k": -1}, {"x-session-affinity": "abc"}
+    kwargs = make_agent(
+        "openai/m", "http://x/v1", _Env(), tmp_path / "t.json", {}, extra_body=body, extra_headers=headers
+    ).model.config.model_kwargs
+    plain = make_agent("openai/m", "http://x/v1", _Env(), tmp_path / "u.json", {}).model.config.model_kwargs
+    assert kwargs["extra_body"] == body and kwargs["extra_headers"] == headers
+    assert kwargs["temperature"] == 1.0 and kwargs["top_p"] == 0.95
+    assert "extra_body" not in plain and "extra_headers" not in plain
+
+
+def test_agent_extra_body_must_be_a_json_object():
+    parser = arg_parser()
+    base = ["--out", "o", "--agent-model", "openai/m", "--sandbox-python", "p"]
+    args = parser.parse_args([*base, "--agent-extra-body", '{"reasoning_effort": "high"}'])
+    assert args.agent_extra_body == {"reasoning_effort": "high"}
+    assert parser.parse_args(base).agent_extra_body is None
+    with pytest.raises(SystemExit):
+        parser.parse_args([*base, "--agent-extra-body", '["high"]'])
+
+
+def test_session_affinity_header_is_baseten_only_and_stable_per_episode(tmp_path):
+    first = session_headers("baseten", tmp_path / "ep1")
+    assert first == session_headers("baseten", tmp_path / "ep1")
+    assert first != session_headers("baseten", tmp_path / "ep2")
+    assert session_headers("nebius", tmp_path / "ep1") is None and session_headers(None, tmp_path / "ep1") is None
 
 
 def test_cost_uses_the_providers_price_when_one_is_listed():

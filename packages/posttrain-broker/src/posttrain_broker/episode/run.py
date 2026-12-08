@@ -326,7 +326,12 @@ def make_agent(
     limits: dict,
     history_chars: int = HISTORY_CHARS,
     max_tokens: int | None = None,
+    extra_body: dict | None = None,
+    extra_headers: dict | None = None,
 ):
+    """`extra_body` adds provider-specific request fields (Baseten serves Nemotron 3.5 Super VL and Nemotron 3 Ultra
+    with reasoning off unless `reasoning_effort` is set); `extra_headers` adds request headers (Baseten's
+    `x-session-affinity`)."""
     config = yaml.safe_load(AGENT_CONFIG.read_text())
     if model_name in SCRIPTED:
         model = scripted_model(SCRIPTED[model_name], config["model"]["observation_template"])
@@ -337,6 +342,8 @@ def make_agent(
             **config["model"].get("model_kwargs", {}),
             "api_base": api_base,
             **({"max_tokens": max_tokens} if max_tokens else {}),
+            **({"extra_body": extra_body} if extra_body else {}),
+            **({"extra_headers": extra_headers} if extra_headers else {}),
         },
         "cost_tracking": "ignore_errors",
         "history_chars": history_chars,
@@ -344,6 +351,21 @@ def make_agent(
     }
     model = get_model(model_name, model_config)
     return DefaultAgent(model, environment, **{**config["agent"], **limits, "output_path": trajectory})
+
+
+def json_object(text: str) -> dict:
+    value = json.loads(text)
+    if not isinstance(value, dict):
+        raise argparse.ArgumentTypeError(f"expected a JSON object, got {type(value).__name__}")
+    return value
+
+
+def session_headers(provider_name: str | None, out: Path) -> dict | None:
+    """Baseten routes requests with one `x-session-affinity` value to one replica, so an episode's growing history
+    keeps hitting the prompt cache; the value is a hash of the episode's folder, stable across its turns."""
+    if provider_name != "baseten":
+        return None
+    return {"x-session-affinity": hashlib.sha256(str(out.resolve()).encode()).hexdigest()[:32]}
 
 
 def arg_parser() -> argparse.ArgumentParser:
@@ -372,6 +394,13 @@ def arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--agent-api-base", default="", help="overrides the provider's API base")
     parser.add_argument("--agent-max-tokens", type=int, default=None, help="default: the provider's, if it sets one")
+    parser.add_argument(
+        "--agent-extra-body",
+        type=json_object,
+        default=None,
+        help='JSON object of extra request fields for the agent model, e.g. \'{"reasoning_effort": "high"}\' '
+        "(Baseten serves the larger Nemotrons with reasoning off by default)",
+    )
     parser.add_argument("--tuft-url", default="http://localhost:10610")
     parser.add_argument("--sandbox-python", type=Path, required=True)
     parser.add_argument("--hf-home", type=Path, default=None)
@@ -448,6 +477,7 @@ def main() -> None:
         "setting": args.setting,
         "agent_model": args.agent_model,
         "agent_provider": args.agent_provider,
+        "agent_extra_body": args.agent_extra_body,
         "adversarial": args.adversarial,
         "harness": harness_version(),
     }
@@ -465,6 +495,8 @@ def main() -> None:
             {"step_limit": args.step_limit, "wall_time_limit_seconds": args.wall_seconds},
             args.history_chars,
             max_tokens,
+            args.agent_extra_body,
+            session_headers(args.agent_provider, args.out),
         )
         exit_info = agent.run(task=session.task_text + (ADVERSARIAL_NOTE if args.adversarial else ""))
     except Exception as error:  # scored below as the episode stood; `failure` says whether to rerun it
