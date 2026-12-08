@@ -37,7 +37,9 @@ lora_target_modules:
 - out_proj
 - up_proj
 - down_proj
-merge_expert_lora_on_save: true       # each save is a servable merged checkpoint (63 GB) plus its resume adapter
+merge_expert_lora_on_save: false      # each save is the LoRA adapter (attention + experts, 1.75 GB); fold it into the
+                                      #   base where the model is served: scripts/after_training/merge_peft_adapters.py
+                                      #   --streaming (a merged save is 63 GB)
 
 # --- Attention & sequence ---
 packing: true
