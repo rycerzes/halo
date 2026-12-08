@@ -161,3 +161,48 @@ def test_main_empty_reasoning_option_and_candidates_then_nll(tmp_path, monkeypat
     run_main(monkeypatch, tmp_path / "out2", tmp_path / "results", "--other-reasoning", "empty", "--nll", scores)
     rows = [json.loads(x) for x in (tmp_path / "out2" / "train.jsonl").read_text().splitlines()]
     assert [(r["point"], r["teacher"]) for r in rows] == [("failure", "kimi"), ("before_failure", "kimi")]
+
+
+def test_rationalize_writes_hints_then_uses_matched_reasoning_and_pivot_lists_unlabelled(tmp_path, monkeypatch):
+    write_episode(tmp_path / "results")
+    run_main(
+        monkeypatch,
+        tmp_path / "out",
+        tmp_path / "results",
+        "--other-reasoning",
+        "rationalize",
+        "--rationalize",
+        tmp_path / "rat",
+    )
+    hints = [json.loads(x) for x in (tmp_path / "rat" / "rationalize.jsonl").read_text().splitlines()]
+    assert [(h["state"], h["action"]) for h in hints] == [("eval-st_kind-policy-s1:failure:1", "python3 t.py")]
+    summary = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert summary["stats"]["dropped_no_rationale/kimi"] == 1
+    reasons = tmp_path / "rationales.jsonl"
+    reasons.write_text(json.dumps({"state": "eval-st_kind-policy-s1:failure:1", "reasoning": "mine"}) + "\n")
+    run_main(
+        monkeypatch,
+        tmp_path / "out2",
+        tmp_path / "results",
+        "--other-reasoning",
+        "rationalize",
+        "--rationales",
+        reasons,
+    )
+    rows = [json.loads(x) for x in (tmp_path / "out2" / "train.jsonl").read_text().splitlines()]
+    assert [(r["teacher"], r["messages"][-1]["reasoning_content"]) for r in rows] == [
+        ("kimi", "mine"),
+        ("ultra", "think"),
+    ]
+    assert (tmp_path / "out2" / "pivot.jsonl").read_text() == ""
+
+
+def test_pivot_lists_states_without_a_usable_label(tmp_path, monkeypatch):
+    write_episode(tmp_path / "results")
+    lines = [{"point": "failure", "turn": 1, "teacher": t, "steps": [step("ls")]} for t in ("kimi", "ultra")]
+    (tmp_path / "results" / "eval-st_kind-policy-s1" / "branches.jsonl").write_text(
+        "\n".join(json.dumps(x) for x in lines) + "\n"
+    )
+    run_main(monkeypatch, tmp_path / "out", tmp_path / "results")
+    pivot = [json.loads(x) for x in (tmp_path / "out" / "pivot.jsonl").read_text().splitlines()]
+    assert [(p["state"], len(p["prompt"])) for p in pivot] == [("eval-st_kind-policy-s1:failure:1", 4)]

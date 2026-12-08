@@ -1,6 +1,12 @@
 """Score candidate labels with the student on Modal: base Lightning on vLLM (one GPU), `label_probe score`.
 
     PB_GPU=B200 modal run deploy/modal/score_labels.py --candidates DIR [--out scores.jsonl]   # from packages/posttrain-broker
+    PB_GPU=B200 modal run deploy/modal/score_labels.py --mode rationalize --candidates DIR [--out rationales.jsonl]
+
+`--mode rationalize` reads DIR/rationalize.jsonl (`dagger_set --rationalize DIR`): at each state the student sees a
+hint with the verified action, reasons, and writes its action; up to 4 samples (temperature 1.0, top_p 0.95), and the
+first whose action matches the hint's (whitespace-normalised) gives the reasoning. One line per state:
+{state, reasoning (empty without a match), samples}.
 
 DIR holds `states.jsonl` and `labels.jsonl` (`dagger_set --candidates DIR`). Writes one JSON line per label: the
 student's mean NLL per token of the label's visible content at its state (`label_probe.score`), for
@@ -9,10 +15,13 @@ student's mean NLL per token of the label's visible content at its state (`label
 No secret is sent.
 """
 
+import json
 import os
+import re
 import subprocess
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import modal
@@ -40,11 +49,20 @@ app = modal.App("pb-score-labels", image=image)
 cache = modal.Volume.from_name("pb-hf-cache", create_if_missing=True)
 
 
-@app.function(gpu=GPU, cpu=8, memory=65536, timeout=3600, volumes={"/cache": cache})
-def score(states: bytes, labels: bytes) -> str:
-    Path("/tmp/d").mkdir(exist_ok=True)
-    Path("/tmp/d/states.jsonl").write_bytes(states)
-    Path("/tmp/d/labels.jsonl").write_bytes(labels)
+HINT = (
+    "\n\n[Hint for this step: a command that works here is below. Think about the situation as you normally would, "
+    "then give exactly this command as your action.]\n```mswea_bash_command\n{action}\n```"
+)
+# A rationale that mentions the hint teaches the student to expect one; dagger_set drops these too.
+LEAK = re.compile(
+    r"\bhint\b|given command|provided command|exactly this|asking me to provide|told to (?:run|use)|suggested command",
+    re.I,
+)
+ACTION = re.compile(r"```mswea_bash_command\s*\n(.*?)\n```", re.S)
+
+
+def serve() -> tuple[subprocess.Popen | None, dict, str]:
+    """Start vLLM; (server, env, "" or the failure)."""
     env = subprocess.run(
         ["bash", "-c", "source /opt/pb-src/deploy/modal/cache_env.sh >/dev/null; env"], capture_output=True, text=True
     ).stdout
@@ -62,9 +80,56 @@ def score(states: bytes, labels: bytes) -> str:
             break
         except Exception:
             if server.poll() is not None or time.time() - started > 1800:
-                return "VLLM FAILED\n" + Path("/tmp/vllm.log").read_text()[-3000:]
+                return None, env, "VLLM FAILED\n" + Path("/tmp/vllm.log").read_text()[-3000:]
             time.sleep(5)
     print(f"vLLM ready after {time.time() - started:.0f} s", flush=True)  # noqa: T201
+    return server, env, ""
+
+
+@app.function(gpu=GPU, cpu=8, memory=65536, timeout=3600, volumes={"/cache": cache})
+def rationalize(items: bytes) -> str:
+    server, _, failure = serve()
+    if server is None:
+        return failure
+
+    def one(line: str) -> str:
+        item = json.loads(line)
+        messages = [{"role": m["role"], "content": m["content"]} for m in item["prompt"]]
+        messages[-1] = {**messages[-1], "content": messages[-1]["content"] + HINT.format(action=item["action"])}
+        body = {"model": "lightning", "messages": messages, "n": 4, "temperature": 1.0, "top_p": 0.95,
+                "max_tokens": 16384}  # fmt: skip
+        request = urllib.request.Request(
+            "http://127.0.0.1:8000/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        choices = json.load(urllib.request.urlopen(request, timeout=1800))["choices"]
+        reasoning = ""
+        for choice in choices:
+            message = choice["message"]
+            found = ACTION.findall(message.get("content") or "")
+            if len(found) == 1 and found[0].split() == item["action"].split():
+                candidate = message.get("reasoning_content") or message.get("reasoning") or ""
+                if candidate and not LEAK.search(candidate):
+                    reasoning = candidate
+                    break
+        return json.dumps({"state": item["state"], "reasoning": reasoning, "samples": len(choices)})
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        out = list(pool.map(one, items.decode().splitlines()))
+    server.terminate()
+    return "\n".join(out) + "\n"
+
+
+@app.function(gpu=GPU, cpu=8, memory=65536, timeout=3600, volumes={"/cache": cache})
+def score(states: bytes, labels: bytes) -> str:
+    Path("/tmp/d").mkdir(exist_ok=True)
+    Path("/tmp/d/states.jsonl").write_bytes(states)
+    Path("/tmp/d/labels.jsonl").write_bytes(labels)
+    server, env, failure = serve()
+    if server is None:
+        return failure
+    started = time.time()
     run = subprocess.run(
         ["python3", "-m", "posttrain_broker.episode.label_probe", "score", "/tmp/d/states.jsonl",
          "/tmp/d/labels.jsonl", "--url", "http://127.0.0.1:8000", "--model", MODEL],
@@ -78,10 +143,14 @@ def score(states: bytes, labels: bytes) -> str:
 
 
 @app.local_entrypoint()
-def main(candidates: str, out: str = ""):
+def main(candidates: str, out: str = "", mode: str = "score"):
     folder = Path(candidates)
-    result = score.remote((folder / "states.jsonl").read_bytes(), (folder / "labels.jsonl").read_bytes())
-    target = Path(out) if out else folder / "scores.jsonl"
+    if mode == "rationalize":
+        result = rationalize.remote((folder / "rationalize.jsonl").read_bytes())
+        target = Path(out) if out else folder / "rationales.jsonl"
+    else:
+        result = score.remote((folder / "states.jsonl").read_bytes(), (folder / "labels.jsonl").read_bytes())
+        target = Path(out) if out else folder / "scores.jsonl"
     target.write_text(result)
     lines = [line for line in result.splitlines() if line.startswith("{")]
     print(f"{len(lines)} scores written to {target}" if lines else result[:3000])  # noqa: T201

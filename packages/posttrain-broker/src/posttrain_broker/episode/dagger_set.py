@@ -37,7 +37,12 @@ student's own family) keeps its reasoning; for any other teacher the row is drop
 default) or kept with empty reasoning (`empty`). Lightning is a reasoning model and its template renders empty
 reasoning as `<think></think>`; trained on such rows a reasoning model learns to stop reasoning (Crusoe, "Preserving
 the trace", 2026: valid reasoning 100% -> 0% on Qwen3-4B-Thinking), and Kimi's reasoning cost Lightning 3.84
-nats/token in arm A. The summary reports the share of rows with empty reasoning. Late points (budget and submit
+nats/token in arm A. The summary reports the share of rows with empty reasoning. `--other-reasoning
+rationalize` keeps those rows with the student's own reasoning for the chosen action (STaR's rationalization:
+`--rationalize DIR` writes `rationalize.jsonl`, `deploy/modal/score_labels.py --mode rationalize` has the student
+reason towards the action given as a hint, and `--rationales FILE` reads back the reasoning whose action matched; the
+trained row holds no hint); without a matching rationale the row is dropped. `pivot.jsonl` lists the states with no
+usable label, for offline PivotRL (SCoRe's hard-to-teach states go to RL). Late points (budget and submit
 decisions) are left out unless `--include-late`: a roll of at most 3 steps can't show whether submitting then was
 right.
 """
@@ -55,6 +60,10 @@ from posttrain_broker.episode.sft_set import NAMES_TEACHER, close_fence, first_p
 
 USABLE = 2
 RUNS_CODE = re.compile(r"(?:^|[\s;&|(])(?:python3?|bash|sh|\./[\w.-]+)\s+(?:-[cm]\s|[\w./-]+\.(?:py|sh)\b)", re.M)
+HINT_LEAK = re.compile(
+    r"\bhint\b|given command|provided command|exactly this|asking me to provide|told to (?:run|use)|suggested command",
+    re.I,
+)
 OTHER_NAMES = re.compile(r"\b(?:Kimi|Moonshot|Nemotron[- ]3[- ]Ultra)\b")
 
 
@@ -146,7 +155,9 @@ def main() -> None:
     parser.add_argument("--prefer", default="ultra", help="teacher that wins a tie")
     parser.add_argument("--include-late", action="store_true")
     parser.add_argument("--keep-reasoning", action="append", default=None, help="teachers whose reasoning trains")
-    parser.add_argument("--other-reasoning", choices=("drop", "empty"), default="drop")
+    parser.add_argument("--other-reasoning", choices=("drop", "empty", "rationalize"), default="drop")
+    parser.add_argument("--rationalize", type=Path, default=None, help="write the hint prompts for rationalization")
+    parser.add_argument("--rationales", type=Path, default=None, help="`score_labels --mode rationalize` output")
     parser.add_argument("--candidates", type=Path, default=None, help="write usable labels for `label_probe score`")
     parser.add_argument("--nll", type=Path, default=None, help="`label_probe score` output for those candidates")
     parser.add_argument("--test-fraction", type=float, default=0.05)
@@ -163,13 +174,23 @@ def main() -> None:
             if line.startswith("{"):
                 score = json.loads(line)
                 nll.setdefault(score["state"], {})[score["teacher"]] = score["content_nll"]
+    rationales: dict[str, str] = {}
+    if args.rationales:
+        for line in args.rationales.read_text().splitlines():
+            if line.startswith("{") and (item := json.loads(line)).get("reasoning"):
+                if not HINT_LEAK.search(item["reasoning"]):  # a rationale that mentions the hint isn't trained
+                    rationales[item["state"]] = item["reasoning"]
+    hints = None
+    if args.rationalize:
+        args.rationalize.mkdir(parents=True, exist_ok=True)
+        hints = (args.rationalize / "rationalize.jsonl").open("w")
     candidates = None
     if args.candidates:
         args.candidates.mkdir(parents=True, exist_ok=True)
         candidates = {n: (args.candidates / f"{n}.jsonl").open("w") for n in ("states", "labels")}
     args.out.mkdir(parents=True, exist_ok=True)
     stats, by_teacher, pairs = Counter(), Counter(), Counter()
-    files = {name: (args.out / f"{name}.jsonl").open("w") for name in ("labels", "train", "test")}
+    files = {name: (args.out / f"{name}.jsonl").open("w") for name in ("labels", "train", "test", "pivot")}
     for results in args.results:
         for episode in sorted(p for p in results.iterdir() if (p / "branches.jsonl").exists()):
             result = json.loads((episode / "result.json").read_text()) if (episode / "result.json").exists() else {}
@@ -214,6 +235,15 @@ def main() -> None:
                 files["labels"].write(json.dumps(record) + "\n")
                 if chosen is None:
                     stats["no_usable_label"] += 1
+                    pivot = {
+                        "state": sid,
+                        "episode": episode.name,
+                        "setting": setting,
+                        "point": point["point"],
+                        "turn": point["turn"],
+                        "prompt": [*map(uniform, state_messages(trajectory, point["turn"]))],
+                    }
+                    files["pivot"].write(json.dumps(pivot) + "\n")
                     continue
                 if point["point"] == "late" and not args.include_late:
                     stats["skipped_late"] += 1
@@ -221,7 +251,18 @@ def main() -> None:
                 if chosen not in keep and args.other_reasoning == "drop":
                     stats[f"dropped_reasoning_policy/{chosen}"] += 1
                     continue
-                message, refused = target(point["rolls"][chosen][0], chosen in keep)
+                first = point["rolls"][chosen][0]
+                if chosen not in keep and args.other_reasoning == "rationalize":
+                    if hints is not None:
+                        prompt = [*map(uniform, state_messages(trajectory, point["turn"]))]
+                        hints.write(json.dumps({"state": sid, "prompt": prompt, "action": first["action"]}) + "\n")
+                        stats["rationalize_requests"] += 1
+                    if sid not in rationales:
+                        stats[f"dropped_no_rationale/{chosen}"] += 1
+                        continue
+                    first = {**first, "reasoning": rationales[sid]}
+                    stats["rows_rationalized"] += 1
+                message, refused = target(first, chosen in keep or args.other_reasoning == "rationalize")
                 if message is None:
                     stats[f"dropped_{refused}"] += 1
                     continue
@@ -244,7 +285,7 @@ def main() -> None:
                 stats[f"rows_by_teacher/{chosen}"] += 1
                 stats[f"rows_by_setting/{setting}"] += 1
                 stats["rows_empty_reasoning"] += not message["reasoning_content"]
-    for handle in [*files.values(), *(candidates or {}).values()]:
+    for handle in [*files.values(), *(candidates or {}).values(), *([hints] if hints else [])]:
         handle.close()
     rows = stats["rows/train"] + stats["rows/test"]
     summary = {
