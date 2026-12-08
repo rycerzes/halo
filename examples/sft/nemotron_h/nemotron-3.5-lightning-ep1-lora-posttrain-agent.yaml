@@ -37,7 +37,10 @@ lora_target_modules:
 - out_proj
 - up_proj
 - down_proj
-merge_expert_lora_on_save: true       # each save is a servable merged checkpoint (63 GB) plus its resume adapter
+merge_expert_lora_on_save: true       # each save is a servable merged checkpoint (63 GB) plus its resume adapter.
+                                      #   An adapter-only save does not merge afterwards in Halo 1.3.0: the
+                                      #   streaming merge looks the experts up as model.layers.*, the hub stores
+                                      #   them as backbone.layers.*, and it refuses all 5,888 expert tensors.
 
 # --- Attention & sequence ---
 packing: true

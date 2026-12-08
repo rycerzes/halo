@@ -36,6 +36,10 @@ model:
   model_class: litellm_textbased
   model_kwargs:
     drop_params: true
+    # Nemotron 3.5 Lightning's recommended sampling (its model card and generation_config.json), set here so no
+    # provider's or engine's default decides it: every episode and the eval sample the same way.
+    temperature: 1.0
+    top_p: 0.95
   observation_template: |
     {% if output.exception_info -%}
     <exception>{{output.exception_info}}</exception>

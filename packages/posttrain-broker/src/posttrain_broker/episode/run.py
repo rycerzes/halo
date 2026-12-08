@@ -298,18 +298,24 @@ def harness_version() -> dict:
     return {"build": build, "source_sha256": digest.hexdigest()[:16]}
 
 
+AGENT_MAX_TOKENS = 16384
+"""Completion-token cap per reply when neither --agent-max-tokens nor the provider sets one."""
+
+
 def agent_endpoint(
     provider_name: str | None, api_base: str, max_tokens: int | None, environ
 ) -> tuple[str, int | None, str | None]:
     """(API base, completion-token cap, key) for the agent's model. Without a provider the caller's API base is used
-    and the key stays in AGENT_API_KEY (key None); with one, its base, cap and key variable fill what is not given."""
+    and the key stays in AGENT_API_KEY (key None); with one, its base, cap and key variable fill what is not given.
+    The cap falls back to `AGENT_MAX_TOKENS`, so a server that would fill the context (vLLM) or default to its own
+    limit (Nebius: 8192) caps replies as every collected episode did."""
     if provider_name is None:
-        return api_base, max_tokens, None
+        return api_base, max_tokens or AGENT_MAX_TOKENS, None
     provider = PROVIDERS[provider_name]
     key = environ.get(provider.key_variable, "").strip()
     if not key:
         raise ValueError(f"--agent-provider {provider.name} needs {provider.key_variable}")
-    return api_base or provider.base_url, max_tokens or provider.max_tokens, key
+    return api_base or provider.base_url, max_tokens or provider.max_tokens or AGENT_MAX_TOKENS, key
 
 
 def make_agent(

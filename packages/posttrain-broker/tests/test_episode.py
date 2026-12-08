@@ -557,12 +557,26 @@ def test_the_model_sees_and_the_rows_hold_the_same_trimmed_history(tmp_path, mon
 
 def test_agent_endpoint_takes_base_cap_and_key_from_the_provider():
     environ = {"DEEPINFRA_API_KEY": "di-key", "NEBIUS_API_KEY": "nb-key"}
-    assert agent_endpoint(None, "http://x/v1", None, environ) == ("http://x/v1", None, None)
+    assert agent_endpoint(None, "http://x/v1", None, environ) == ("http://x/v1", 16384, None)
     assert agent_endpoint("deepinfra", "", None, environ) == ("https://api.deepinfra.com/v1/openai", 16384, "di-key")
-    assert agent_endpoint("nebius", "", None, environ) == ("https://api.tokenfactory.nebius.com/v1", None, "nb-key")
+    assert agent_endpoint("nebius", "", None, environ) == ("https://api.tokenfactory.nebius.com/v1", 16384, "nb-key")
     assert agent_endpoint("deepinfra", "http://override/v1", 4096, environ) == ("http://override/v1", 4096, "di-key")
     with pytest.raises(ValueError, match="TOGETHER_API_KEY"):
         agent_endpoint("together", "", None, environ)
+
+
+def test_sampling_is_pinned_to_lightnings_recommended_settings(tmp_path):
+    """Not left to a provider's or engine's default (Nebius: temperature 1, top_p from the engine)."""
+
+    class _Env:
+        def get_template_vars(self, **kwargs):
+            return kwargs
+
+        def serialize(self):
+            return {}
+
+    kwargs = make_agent("openai/m", "http://x/v1", _Env(), tmp_path / "t.json", {}).model.config.model_kwargs
+    assert kwargs["temperature"] == 1.0 and kwargs["top_p"] == 0.95
 
 
 def test_the_completion_cap_reaches_the_model_request(tmp_path):
