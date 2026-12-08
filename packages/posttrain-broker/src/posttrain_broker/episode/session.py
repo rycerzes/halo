@@ -17,7 +17,7 @@ from minisweagent.exceptions import Submitted
 
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter, Servers
 from posttrain_broker.episode.redaction import redact_value, secret_values
-from posttrain_broker.episode.sandbox import HostBridge, LocalBridgeEnvironment, SandboxEnvironment
+from posttrain_broker.episode.sandbox import COMMAND_MEMORY_MB, HostBridge, LocalBridgeEnvironment, SandboxEnvironment
 from posttrain_broker.episode.workspace import EpisodeSpec, build
 from posttrain_broker.inner_run import evaluate_sampler, evaluate_tiers
 from posttrain_broker.tasks import SCREENABLE, TaskBase, kind_shifted
@@ -149,6 +149,8 @@ class SessionConfig:
     """`dev_eval` also reports the checkpoint's and the untrained model's accuracy on dev-split control items, so the
     agent can see forgetting before it submits. `run.py` turns it on (its `--dev-control` default)."""
     command_timeout: int = 600
+    command_memory_mb: int | None = COMMAND_MEMORY_MB
+    """Each sandboxed command's data limit (`sandbox.memory_prelude`); None or 0 for none. Not applied in local mode."""
     budget: Budget = field(default_factory=Budget)
 
 
@@ -186,6 +188,7 @@ class EpisodeSession:
             samples=config.samples,
             dev_items=config.dev_items,
             command_timeout=config.command_timeout,
+            command_memory_mb=config.command_memory_mb if infra.sandbox != "local" else None,
             seed=config.seed,
             max_tokens=config.max_tokens,
             hidden_items=config.hidden_items,
@@ -222,6 +225,7 @@ class EpisodeSession:
                 base_model=config.base_model,
                 hf_home=infra.hf_home,
                 timeout=config.command_timeout,
+                memory_mb=config.command_memory_mb,
             )
         self.environment = BudgetedEnvironment(
             environment,

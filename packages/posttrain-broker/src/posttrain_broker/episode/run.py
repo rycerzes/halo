@@ -36,6 +36,7 @@ from minisweagent.models.utils.actions_text import parse_regex_actions
 from posttrain_broker.episode.broker import Budget
 from posttrain_broker.episode.history import visible_history
 from posttrain_broker.episode.redaction import take_secrets
+from posttrain_broker.episode.sandbox import COMMAND_MEMORY_MB
 from posttrain_broker.episode.session import EpisodeSession, Infrastructure, SessionConfig
 from posttrain_broker.episode.settings import SETTINGS, Setting
 from posttrain_broker.episode.workspace import TUFT_PORT
@@ -408,6 +409,12 @@ def arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--step-limit", type=int, default=60)
     parser.add_argument("--wall-seconds", type=int, default=1800)
     parser.add_argument("--command-timeout", type=int, default=600)
+    parser.add_argument(
+        "--command-memory-mb",
+        type=int,
+        default=COMMAND_MEMORY_MB,
+        help="data limit of each sandboxed command, in MB; 0 for none",
+    )
     parser.add_argument("--optim-steps", type=int, default=60)
     parser.add_argument("--dev-evals", type=int, default=8)
     parser.add_argument("--hidden-items", type=int, default=200)
@@ -463,6 +470,7 @@ def main() -> None:
         control_items=args.control_items,
         dev_control=args.dev_control,
         command_timeout=args.command_timeout,
+        command_memory_mb=args.command_memory_mb,
         budget=Budget(optim_steps=args.optim_steps, dev_evals=args.dev_evals, wall_seconds=args.wall_seconds),
     )
     infra = Infrastructure(

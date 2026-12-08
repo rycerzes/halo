@@ -102,6 +102,15 @@ def _checks(env: SandboxEnvironment, workspace: Path) -> list[tuple[str, bool, s
             out["output"][-200:],
         )
     )
+    over = 2 * (env.memory_mb or 0) * 1024 * 1024
+    out = run(f"python3 -c 'bytearray({over})' 2>&1 | tail -1; echo alive")
+    results.append(
+        (
+            "a command over the memory limit fails alone",
+            bool(env.memory_mb) and "MemoryError" in out["output"] and out["output"].strip().endswith("alive"),
+            out["output"][-200:],
+        )
+    )
     canary = "pbcheck-" + secrets.token_hex(8)
     with _environ_value("TUFT_API_KEY", canary):
         out = run("env; cat /proc/*/environ 2>/dev/null | tr '\\0' '\\n'")["output"]

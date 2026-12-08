@@ -33,10 +33,12 @@ from posttrain_broker.episode.run import (
     token_usage,
 )
 from posttrain_broker.episode.sandbox import (
+    COMMAND_MEMORY_MB,
     HostBridge,
     LocalBridgeEnvironment,
     bridge_prelude,
     bwrap_args,
+    memory_prelude,
     python_prefixes,
 )
 from posttrain_broker.episode.session import (
@@ -301,6 +303,25 @@ def test_hinted_workspace_adds_the_starter(tmp_path):
     root = build(tmp_path / "ws", spec, TASKS["rg_countdown"], Budget())
     py_compile.compile(str(root / "starter_rl.py"), doraise=True)
     assert "`starter_rl.py`: a working RL loop" in (root / "TASK.md").read_text()
+
+
+def test_memory_prelude_caps_each_commands_data_and_can_be_off():
+    assert memory_prelude(512) == "ulimit -d 524288\n"
+    assert memory_prelude(0) == "" and memory_prelude(None) == ""
+    assert COMMAND_MEMORY_MB == 8192
+
+
+def test_task_text_states_the_memory_limit_only_when_there_is_one():
+    capped = EpisodeSpec(task_id="rg_countdown", base_model="m", tier=1, command_memory_mb=8192)
+    assert "600 s timeout and a 8 GB memory limit" in task_text(capped, Budget())
+    plain = EpisodeSpec(task_id="rg_countdown", base_model="m", tier=1)
+    assert "memory limit" not in task_text(plain, Budget())
+
+
+def test_command_memory_defaults_to_the_sandbox_cap_and_zero_turns_it_off():
+    base = ["--out", "o", "--agent-model", "openai/m", "--sandbox-python", "p"]
+    assert arg_parser().parse_args(base).command_memory_mb == COMMAND_MEMORY_MB
+    assert arg_parser().parse_args([*base, "--command-memory-mb", "0"]).command_memory_mb == 0
 
 
 def test_task_text_names_the_family_and_warns_about_the_hidden_test():

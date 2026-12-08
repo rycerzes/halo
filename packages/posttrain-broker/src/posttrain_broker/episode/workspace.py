@@ -75,8 +75,8 @@ submission it scores nothing.
 
 ## Working rules
 
-- Every command runs in a fresh shell with a {command_timeout} s timeout, and background processes end with the
-  command. Training state lives on the server: save it (`save_state`, `save_weights_for_sampler`) and resume in
+- Every command runs in a fresh shell with a {command_timeout} s timeout{memory_text}, and background processes end
+  with the command. Training state lives on the server: save it (`save_state`, `save_weights_for_sampler`) and resume in
   the next command.
 - Keep notes in PROGRESS.md: what you tried, the scores, what comes next.
 - When you are done: `submit`, then run `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` on its own.
@@ -257,6 +257,8 @@ class EpisodeSpec:
     samples: int = 20
     dev_items: int = 100
     command_timeout: int = 600
+    command_memory_mb: int | None = None
+    """The sandbox's data limit per command, stated in TASK.md; None states none."""
     seed: int = 0
     max_tokens: int = 512
     hidden_items: int = 200
@@ -282,6 +284,7 @@ def task_text(spec: EpisodeSpec, budget: Budget) -> str:
         sampled_sequences=budget.sampled_sequences,
         training_runs=budget.training_runs,
         command_timeout=spec.command_timeout,
+        memory_text=f" and a {spec.command_memory_mb // 1024} GB memory limit" if spec.command_memory_mb else "",
         max_tokens=spec.max_tokens,
         hidden_items=spec.hidden_items,
         starter_text=STARTER_TEXT if spec.workspace == "hinted" else "",

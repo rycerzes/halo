@@ -24,6 +24,15 @@ SOCKETS_IN_SANDBOX = "/run/pb"
 BRIDGE_IN_SANDBOX = "/opt/pb/bridge.py"
 _SYSTEM_DIRS = ("/usr", "/bin", "/lib", "/lib64", "/sbin", "/etc")
 FULL_PROC = Path("/run/fullproc")
+COMMAND_MEMORY_MB = 8192
+"""Each sandboxed command's data limit. Without one, a runaway command (a Dec 8 episode's parser) filled the host's
+memory and the OOM killer took the episode process with it, so the episode left no result."""
+
+
+def memory_prelude(memory_mb: int | None) -> str:
+    """Shell that caps the command's data (RLIMIT_DATA, which counts private anonymous mappings since Linux 4.7, so
+    a large allocation fails with MemoryError instead of exhausting the host); empty for no cap."""
+    return f"ulimit -d {memory_mb * 1024}\n" if memory_mb else ""
 
 
 def sandbox_env(base_model: str, workspace: Path, python_bin: Path, hf_home: Path | None) -> dict[str, str]:
@@ -172,8 +181,10 @@ class SandboxEnvironment(BubblewrapEnvironment):
         base_model: str,
         hf_home: Path | None = None,
         timeout: int = 600,
+        memory_mb: int | None = COMMAND_MEMORY_MB,
         **kwargs: Any,
     ):
+        self.memory_mb = memory_mb
         super().__init__(
             config_class=SandboxEnvironmentConfig,
             cwd=str(workspace),
@@ -188,7 +199,11 @@ class SandboxEnvironment(BubblewrapEnvironment):
         )
 
     def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
-        command = bridge_prelude(shlex.quote(self.config.python)) + action.get("command", "")
+        command = (
+            memory_prelude(self.memory_mb)
+            + bridge_prelude(shlex.quote(self.config.python))
+            + action.get("command", "")
+        )
         return super().execute({**action, "command": command}, cwd, timeout=timeout)
 
     def cleanup(self) -> None:
