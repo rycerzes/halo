@@ -23,9 +23,11 @@ import datetime
 import io
 import os
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
+import threading
 from pathlib import Path
 
 import modal
@@ -34,6 +36,9 @@ import modal
 PACKAGE = Path(__file__).resolve().parents[2] if modal.is_local() else Path("/opt/pb-src")
 IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
 GPU = os.environ.get("PB_GPU", "B200:2")
+# Spend cap: the script is stopped after PB_SMOKE_DEADLINE seconds (default 55 min: 6 of start-up, up to 40 of
+# episodes, the probe) and its results are still saved; Modal's own timeout is 5 minutes later.
+DEADLINE = int(os.environ.get("PB_SMOKE_DEADLINE", "3300"))
 
 image = (
     modal.Image.from_registry(IMAGE)
@@ -57,6 +62,7 @@ image = (
             "PB_SMOKE_MODEL": os.environ.get("PB_SMOKE_MODEL", ""),
             "PB_SMOKE_REVISION": os.environ.get("PB_SMOKE_REVISION", ""),
             "PB_SMOKE_LOAD_ONLY": os.environ.get("PB_SMOKE_LOAD_ONLY", "0"),
+            "PB_SMOKE_DEADLINE": str(DEADLINE),
         }
     )
 )
@@ -69,7 +75,7 @@ app = modal.App("pb-eval-smoke", image=image)
 cache = modal.Volume.from_name("pb-hf-cache", create_if_missing=True)
 
 
-@app.function(gpu=GPU, cpu=16, memory=131072, timeout=5400, volumes={"/cache": cache})
+@app.function(gpu=GPU, cpu=16, memory=131072, timeout=DEADLINE + 300, volumes={"/cache": cache})
 def smoke(run: str) -> tuple[str, bytes]:
     """Streams the log as it comes; returns it and a tarball of /out (episode sockets left out)."""
     proc = subprocess.Popen(
@@ -77,14 +83,20 @@ def smoke(run: str) -> tuple[str, bytes]:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        start_new_session=True,  # its own process group, so the deadline stops vLLM, TuFT and the episodes too
     )
     lines = []
+    stopper = threading.Timer(DEADLINE, os.killpg, (proc.pid, signal.SIGKILL))
+    stopper.start()
     try:
         for line in proc.stdout:
             print(line, end="", flush=True)  # noqa: T201
             lines.append(line)
         code = proc.wait()
+        if code == -9:
+            lines.append(f"### stopped at the {DEADLINE} s deadline\n")
     finally:
+        stopper.cancel()
         Path("/out").mkdir(exist_ok=True)
         Path("/out/run.log").write_text("".join(lines))
         shutil.copytree("/out", f"/cache/runs/{run}", dirs_exist_ok=True, ignore=shutil.ignore_patterns("sockets"))
