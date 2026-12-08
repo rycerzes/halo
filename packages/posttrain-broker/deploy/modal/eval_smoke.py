@@ -25,6 +25,9 @@ blank their values from every output):
       PB_SMOKE_EPISODES=2 PB_SMOKE_CONCURRENCY=2 PB_SMOKE_DEADLINE=7200 \
       PB_SMOKE_BRANCH='kimi=moonshotai/Kimi-K3.1-Pro@nebius|ultra=...@baseten{...}' \
       NEBIUS_API_KEY=... BASETEN_API_KEY=... modal run --detach deploy/modal/eval_smoke.py
+
+More TuFT servers: PB_GPU=B200:4 PB_SMOKE_TUFT_GPUS="1 2 3"; PB_SMOKE_MAX_PER_TUFT caps episodes per server (4),
+PB_SMOKE_SEED is the judge seed (0), PB_SMOKE_CPU and PB_SMOKE_MEMORY_MB size the container (16, 131072).
 """
 
 import datetime
@@ -72,6 +75,9 @@ image = (
             "PB_SMOKE_LOAD_ONLY": os.environ.get("PB_SMOKE_LOAD_ONLY", "0"),
             "PB_SMOKE_DEADLINE": str(DEADLINE),
             "PB_SMOKE_BRANCH": os.environ.get("PB_SMOKE_BRANCH", ""),
+            "PB_SMOKE_TUFT_GPUS": os.environ.get("PB_SMOKE_TUFT_GPUS", "1"),
+            "PB_SMOKE_MAX_PER_TUFT": os.environ.get("PB_SMOKE_MAX_PER_TUFT", "4"),
+            "PB_SMOKE_SEED": os.environ.get("PB_SMOKE_SEED", "0"),
         }
     )
 )
@@ -93,7 +99,11 @@ secrets = [modal.Secret.from_dict(teacher_keys)]
 cache = modal.Volume.from_name("pb-hf-cache", create_if_missing=True)
 
 
-@app.function(gpu=GPU, cpu=16, memory=131072, timeout=DEADLINE + 300, volumes={"/cache": cache}, secrets=secrets)
+CPU = float(os.environ.get("PB_SMOKE_CPU", "16"))
+MEMORY_MB = int(os.environ.get("PB_SMOKE_MEMORY_MB", "131072"))
+
+
+@app.function(gpu=GPU, cpu=CPU, memory=MEMORY_MB, timeout=DEADLINE + 300, volumes={"/cache": cache}, secrets=secrets)
 def smoke(run: str) -> tuple[str, bytes]:
     """Streams the log as it comes; returns it and a tarball of /out (episode sockets left out)."""
     proc = subprocess.Popen(

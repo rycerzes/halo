@@ -68,10 +68,11 @@ if [ -n "${PB_SMOKE_BRANCH:-}" ]; then
 fi
 EPISODES=${PB_SMOKE_EPISODES:-2} CONCURRENCY=${PB_SMOKE_CONCURRENCY:-4} MBS=${PB_SMOKE_MBS:-}
 LORAS=${PB_SMOKE_MAX_LORAS:-} FRACTION=${PB_SMOKE_FRACTION:-}
-section "eval: eval_node.sh, TuFT on GPU 1 (micro_batch_size ${MBS:-1}, max_loras ${LORAS:-8}, fraction ${FRACTION:-0.4}), ${PB_SMOKE_SETTINGS:-st_kind base_near}, $EPISODES each, $CONCURRENCY at a time"
+section "eval: eval_node.sh, TuFT on GPUs ${PB_SMOKE_TUFT_GPUS:-1} (micro_batch_size ${MBS:-1}, max_loras ${LORAS:-8}, fraction ${FRACTION:-0.4}), ${PB_SMOKE_SETTINGS:-st_kind base_near}, $EPISODES each, $CONCURRENCY at a time"
 cd /opt/pb-src
 s=$(t)
-bash deploy/judge/eval_node.sh --policy-url http://127.0.0.1:8000/v1 --seed 0 --out /out/eval --tuft-gpus 1 \
+bash deploy/judge/eval_node.sh --policy-url http://127.0.0.1:8000/v1 --seed "${PB_SMOKE_SEED:-0}" --out /out/eval \
+  --tuft-gpus "${PB_SMOKE_TUFT_GPUS:-1}" \
   --concurrency "$CONCURRENCY" ${MBS:+--tuft-micro-batch "$MBS"} ${LORAS:+--tuft-max-loras "$LORAS"} \
   ${FRACTION:+--tuft-sampling-fraction "$FRACTION"} -- --settings ${PB_SMOKE_SETTINGS:-st_kind base_near} \
   --episodes "$EPISODES" --max-per-tuft "${PB_SMOKE_MAX_PER_TUFT:-4}" ${BRANCH[@]+"${BRANCH[@]}"} 2>&1 | tee /out/eval.log | \
