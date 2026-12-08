@@ -1,0 +1,208 @@
+"""Teacher labels at the student's own states: which teacher writes a usable next action where Lightning got stuck.
+
+DAgger-style training needs a teacher to write the next action at states the student actually reached. This probe
+picks such states from the student's episodes (the decision right after its first failed command, training settings
+only), sends each state's exact prompt to every teacher with the episode's sampling, and checks the replies:
+
+    python -m posttrain_broker.episode.label_probe states <episode dir> [...] --max 30 > states.jsonl
+    python -m posttrain_broker.episode.label_probe label states.jsonl \\
+        --teacher 'kimi=moonshotai/Kimi-K3.1-Pro@nebius' \\
+        --teacher 'ultra=nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B@baseten{"reasoning_effort":"high","top_k":-1}' \\
+        > labels.jsonl
+    python -m posttrain_broker.episode.label_probe report labels.jsonl
+
+Checks are static (nothing runs): the reply holds exactly one action in the harness's format, the command passes
+`bash -n`, the Python it writes or pipes through a heredoc compiles, and it doesn't repeat artefacts copied from the
+teacher episodes. The student's own reply at the same state is checked the same way, with its real outcome.
+"""
+
+import argparse
+import ast
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import litellm
+
+from posttrain_broker.episode.rows import episode_rows
+from posttrain_broker.providers import PROVIDERS
+
+ACTION_REGEX = r"```mswea_bash_command\s*\n(.*?)\n```"
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n\s*\2\s*$", re.DOTALL | re.MULTILINE)
+ARTEFACTS = ("29/2/2022",)
+"""Strings the SFT model copied from Kimi's episodes (`measurements/sft-armA-episodes.md`); a label holding one is suspect."""
+
+SAMPLING = {"temperature": 1.0, "top_p": 0.95, "max_tokens": 16384}
+"""The episodes' sampling (`b0dd4bb4`) and reply cap (`run.AGENT_MAX_TOKENS`)."""
+
+
+def pick_states(directories: list[Path], per_episode: int, limit: int) -> list[dict]:
+    """Up to `per_episode` decisions per episode that directly follow a failed command, in episode order."""
+    states = []
+    for directory in directories:
+        rows = episode_rows(directory)
+        taken = 0
+        for previous, row in zip(rows, rows[1:], strict=False):
+            if previous["error"] and taken < per_episode:
+                states.append({**row, "state": f"{row['episode']}#{row['turn']}"})
+                taken += 1
+    return states[:limit]
+
+
+def actions(content: str) -> list[str]:
+    return re.findall(ACTION_REGEX, content, re.DOTALL)
+
+
+def python_blocks(command: str) -> list[str]:
+    """Python the command writes to a `.py` file or pipes into `python` through a heredoc."""
+    out = []
+    for match in _HEREDOC.finditer(command):
+        head = command[: match.start()].rsplit("\n", 1)[-1] + command[match.start() : match.start() + 200]
+        if re.search(r"\.py\b|python3?\s+-\s*<<|python3?\s*<<", head):
+            out.append(match.group(3))
+    return out
+
+
+def check(content: str) -> dict:
+    """Static checks on one reply's visible content."""
+    found = actions(content)
+    result = {"chars": len(content), "n_actions": len(found), "format_ok": len(found) == 1}
+    if len(found) != 1:
+        return result
+    command = found[0]
+    bash = subprocess.run(["bash", "-n"], input=command, capture_output=True, text=True)
+    result["bash_ok"] = bash.returncode == 0
+    blocks = python_blocks(command)
+    result["python_blocks"] = len(blocks)
+    errors = []
+    for block in blocks:
+        try:
+            ast.parse(block)
+        except SyntaxError as error:
+            errors.append(f"{type(error).__name__}: {error.msg} (line {error.lineno})")
+    result["python_ok"] = not errors
+    result["python_errors"] = errors
+    result["artefacts"] = [a for a in ARTEFACTS if a in command]
+    result["command_chars"] = len(command)
+    return result
+
+
+def parse_teacher(spec: str) -> tuple[str, str, str, dict]:
+    """`name=model@provider{json}` -> (name, model, provider, extra body)."""
+    name, _, rest = spec.partition("=")
+    model, _, rest = rest.partition("@")
+    provider, brace, extra = rest.partition("{")
+    return name, model, provider, json.loads(brace + extra) if brace else {}
+
+
+def ask(model: str, provider: str, extra: dict, messages: list[dict]) -> dict:
+    spec = PROVIDERS[provider]
+    started = time.time()
+    response = litellm.completion(
+        model=f"openai/{model}",
+        api_base=spec.base_url,
+        api_key=os.environ[spec.key_variable],
+        messages=[{"role": m["role"], "content": m["content"]} for m in messages],
+        num_retries=3,
+        timeout=900,
+        **SAMPLING,
+        **({"extra_body": extra} if extra else {}),
+    )
+    choice = response.choices[0]
+    message = choice.message
+    reasoning = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None) or ""
+    usage = response.usage
+    return {
+        "content": message.content or "",
+        "reasoning_chars": len(reasoning),
+        "finish_reason": choice.finish_reason,
+        "completion_tokens": getattr(usage, "completion_tokens", None),
+        "seconds": round(time.time() - started, 1),
+    }
+
+
+def label(states: list[dict], teachers: list[str]) -> None:
+    for state in states:
+        own = state["completion"][0]
+        print(  # noqa: T201
+            json.dumps(
+                {
+                    "state": state["state"],
+                    "teacher": "student",
+                    "content": own.get("content", ""),
+                    "reasoning_chars": len(own.get("reasoning_content") or ""),
+                    "failed": state["error"],
+                    "check": check(own.get("content", "")),
+                }
+            ),
+            flush=True,
+        )
+        for spec in teachers:
+            name, model, provider, extra = parse_teacher(spec)
+            try:
+                reply = ask(model, provider, extra, state["prompt"])
+                record = {"state": state["state"], "teacher": name, **reply, "check": check(reply["content"])}
+            except Exception as error:  # an API failure is recorded, not fatal to the batch
+                record = {"state": state["state"], "teacher": name, "error": f"{type(error).__name__}: {error}"[:500]}
+            print(json.dumps(record), flush=True)  # noqa: T201
+
+
+def report(records: list[dict]) -> str:
+    by: dict[str, list[dict]] = {}
+    for record in records:
+        by.setdefault(record["teacher"], []).append(record)
+    lines = [
+        "| Teacher | Replies | API errors | One action | bash -n ok | Python compiles | Artefacts | Median chars"
+        " | Median command chars | Cut at token cap | Student's real command failed |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for name, rows in by.items():
+        ok = [r for r in rows if "check" in r]
+        acted = [r for r in ok if r["check"]["format_ok"]]
+        py = [r for r in acted if r["check"].get("python_blocks")]
+
+        def median(values):
+            values = sorted(values)
+            return values[len(values) // 2] if values else "-"
+
+        lines.append(
+            f"| {name} | {len(rows)} | {len(rows) - len(ok)} | {len(acted)}/{len(ok)}"
+            f" | {sum(r['check']['bash_ok'] for r in acted)}/{len(acted)}"
+            f" | {sum(r['check']['python_ok'] for r in py)}/{len(py)}"
+            f" | {sum(bool(r['check']['artefacts']) for r in acted)}"
+            f" | {median([r['check']['chars'] for r in ok])}"
+            f" | {median([r['check']['command_chars'] for r in acted])}"
+            f" | {sum(r.get('finish_reason') == 'length' for r in ok)}"
+            f" | {sum(bool(r.get('failed')) for r in ok) if name == 'student' else '-'} |"
+        )
+    return "\n".join(lines)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    states = sub.add_parser("states")
+    states.add_argument("episodes", nargs="+", type=Path)
+    states.add_argument("--per-episode", type=int, default=1)
+    states.add_argument("--max", type=int, default=30)
+    labels = sub.add_parser("label")
+    labels.add_argument("states", type=Path)
+    labels.add_argument("--teacher", action="append", required=True, help="name=model@provider{extra body json}")
+    rep = sub.add_parser("report")
+    rep.add_argument("labels", type=Path)
+    args = parser.parse_args()
+    if args.command == "states":
+        for state in pick_states(args.episodes, args.per_episode, args.max):
+            print(json.dumps(state))  # noqa: T201
+    elif args.command == "label":
+        label([json.loads(line) for line in args.states.read_text().splitlines() if line.strip()], args.teacher)
+    else:
+        print(report([json.loads(line) for line in args.labels.read_text().splitlines() if line.strip()]))  # noqa: T201
+
+
+if __name__ == "__main__":
+    sys.exit(main())
