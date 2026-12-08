@@ -38,7 +38,7 @@ measure() {  # label, load_probe args...
     /opt/pb-src/deploy/modal/load_probe.py --tuft-only --label "$label" "$@" \
     2>&1 | tee -a /out/probe.log | grep -E '^\{' | tee -a /out/probe.jsonl | grep -E 'summary|sft_long|idle'
   kill $sampler 2>/dev/null
-  echo "$label: $(( $(t) - s )) s; peak GPU memory $(awk -F', ' '{gsub(/ MiB/,"",$2); if ($2>m) m=$2} END {print m}' "$mem") MiB, peak utilization $(awk -F', ' '{gsub(/ %/,"",$3); if ($3>m) m=$3} END {print m}' "$mem") %"
+  echo "$label: $(( $(t) - s )) s; peak GPU memory $(awk -F', ' '{gsub(/ MiB/,"",$2); if ($2+0>m+0) m=$2} END {print m}' "$mem") MiB, peak utilization $(awk -F', ' '{gsub(/ %/,"",$3); if ($3+0>m+0) m=$3} END {print m}' "$mem") %"
 }
 
 configs=(${PB_SWEEP_CONFIGS:-1:8 16:8 16:16})

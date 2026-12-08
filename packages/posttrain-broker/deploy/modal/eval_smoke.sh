@@ -53,7 +53,7 @@ try: r=json.loads(raw); m=r['choices'][0]['message']; print('ANSWER', repr((m.ge
 except Exception: print('ANSWER FAILED', raw[-500:])"
   vllm_facts
   probe
-  echo "peak GPU memory (MiB): $(awk -F', ' '{gsub(/ MiB/,"",$3); if ($3>m) m=$3} END {print m}' /out/gpu-memory.csv)"
+  echo "peak GPU memory (MiB): $(awk -F', ' '{gsub(/ MiB/,"",$3); if ($3+0>m+0) m=$3} END {print m}' /out/gpu-memory.csv)"
   kill $SAMPLER $VLLM 2>/dev/null
   cache_sizes end
   echo "TOTAL $(( $(t) - START )) s"
@@ -86,7 +86,7 @@ done
 echo "TuFT checkpoint disk: $(du -sh ${PB_WORK:-/opt/pb}/tuft-*/ckpt 2>/dev/null | tr '\t\n' ' ')"
 echo "TuFT HTTP 422 responses: $(cat /out/eval/tuft-*.log 2>/dev/null | grep -c -E '" 422|status_code=422| 422 Unprocessable')"
 grep -h -i -E "out of memory" /out/eval/tuft-*.log 2>/dev/null | cut -c1-300 | head -3
-echo "peak GPU memory (MiB) per GPU: $(awk -F', ' '{gsub(/ MiB/,"",$3); if ($3>m[$2]) m[$2]=$3} END {for (g in m) printf "gpu%s=%s ", g, m[g]}' /out/gpu-memory.csv)"
+echo "peak GPU memory (MiB) per GPU: $(awk -F', ' '{gsub(/ MiB/,"",$3); if ($3+0>m[$2]+0) m[$2]=$3} END {for (g in m) printf "gpu%s=%s ", g, m[g]}' /out/gpu-memory.csv)"
 probe
 kill $SAMPLER $VLLM 2>/dev/null
 cache_sizes end
