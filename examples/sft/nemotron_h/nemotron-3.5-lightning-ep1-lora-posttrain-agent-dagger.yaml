@@ -1,0 +1,77 @@
+# NVIDIA Nemotron 3.5 Lightning, LoRA SFT on one H200 (EP1) on DAgger rows of the posttrain-broker environment: teacher
+# actions at states base Lightning reached itself (packages/posttrain-broker, episode/branch.py and dagger_set.py).
+# Same model, LoRA, memory and template settings as nemotron-3.5-lightning-ep1-lora-posttrain-agent.yaml; only the data
+# and the schedule differ. Each row is the conversation Lightning saw plus the chosen teacher's reply with reasoning
+# (Ultra's own, or Lightning's rationalization of Kimi's action); only that reply trains.
+# Data: rycerzes/halo-lightning-agent-dagger config dagger12, 138 train / 21 test rows of about 11k tokens each, so
+# packing at 16,384 holds about one row a pack: 18 steps an epoch at 8 a step, 54 over three. One save an epoch
+# (merged, 63 GB each) to pick the epoch by the behaviour gate, not only by test loss.
+# Launch: halo launch sft <this config>
+
+# --- Model ---
+model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+moe_balancing: bias_update
+
+# --- Dataset ---
+dataset:
+- rycerzes/halo-lightning-agent-dagger:dagger12
+conversation_field: messages
+train_on_last_assistant_only: true    # one reply per row; earlier replies in the row are context
+
+# --- Parallelism & MoE precision ---
+expert_parallel_size: 1               # one GPU; grouped expert-LoRA still runs (DeepEP dispatch is a no-op)
+fp32_grad_reduce: true
+
+# --- LoRA ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- in_proj
+- out_proj
+- up_proj
+- down_proj
+merge_expert_lora_on_save: true       # each save is a servable merged checkpoint (63 GB) plus its resume adapter,
+                                      #   so the recipe serves on stock Halo 1.3.0, whose streaming merge refuses
+                                      #   an adapter-only save (it looks the experts up as model.layers.*, the hub
+                                      #   stores backbone.layers.*). This branch's streaming merge folds one
+                                      #   (scripts/after_training/merge_peft_adapters.py, 1.75 GB adapter).
+
+# --- Attention & sequence ---
+packing: true
+max_length: 16384                     # sft_set drops the few rows longer than this
+
+# --- Training schedule ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8        # 8 packed rows a step
+num_train_epochs: 3.0
+
+# --- Optimizer & LR schedule ---
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 3                       # about 5% of the run
+
+# --- Checkpointing & evaluation ---
+save_steps: 18                        # one save an epoch
+save_total_limit: 3
+save_only_model: true
+eval_strategy: steps
+eval_steps: 6
+eval_on_start: true                   # the base model's test loss
+output_dir: checkpoints/nemotron-3.5-lightning-ep1-lora-posttrain-agent-dagger
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+# report_to stays at its default (none): metrics go to trackio from the run's log, outside the training environment
+remove_unused_columns: false
+dataloader_num_workers: 2
+
+# --- Tokens & chat template ---
+pad_token: <unk>
+assistant_message_template: "<|im_start|>assistant\n"
