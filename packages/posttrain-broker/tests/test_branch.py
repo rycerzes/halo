@@ -1,7 +1,8 @@
 import json
 from types import SimpleNamespace
 
-from posttrain_broker.episode import branch
+from minisweagent.exceptions import Submitted
+from posttrain_broker.episode import branch, run
 from posttrain_broker.episode.branch import Brancher, action_of
 from posttrain_broker.episode.broker import BrokerState, Budget, Meter
 
@@ -16,44 +17,159 @@ def test_action_of_reads_like_the_harness():
 
 
 class FakeEnvironment:
-    def __init__(self, session):
+    """Each command writes a file, creates a TuFT run and spends `kind` from the meter."""
+
+    def __init__(self, session, kind="training_runs"):
         self.session = session
+        self.kind = kind
         self.commands = []
 
     def execute(self, action):
         self.commands.append(action["command"])
-        (self.session.workspace / "made.txt").write_text("branch")
-        self.session.state.meter.charge("training_runs")
-        self.session.state.owned.add("run-from-branch")
+        n = len(self.commands)
+        (self.session.workspace / f"made{n}.txt").write_text("branch")
+        self.session.state.meter.charge(self.kind)
+        self.session.state.owned.add(f"run-from-branch-{n}")
         return {"returncode": 0, "output": "ok", "exception_info": ""}
 
 
-def test_branch_runs_each_teacher_and_restores_the_episode(tmp_path, monkeypatch):
+def make_session(tmp_path, kind="training_runs"):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "notes.md").write_text("agent's file")
     state = BrokerState(meter=Meter(Budget()), dev_eval=lambda path: {}, base_model="m")
     state.owned.add("agent-run")
     session = SimpleNamespace(root=tmp_path, workspace=workspace, state=state, started=100.0)
-    session.environment = FakeEnvironment(session)
+    session.environment = FakeEnvironment(session, kind)
+    return session
+
+
+def fake_ask(asked):
+    def ask(model, provider, extra, messages, api_key=None):
+        asked.append((model, api_key, messages))
+        return {"content": REPLY, "finish_reason": "stop", "reasoning": "think", "reasoning_chars": 5, "seconds": 0.1}
+
+    return ask
+
+
+def observe(output, offset):
+    return [{"role": "user", "content": f"<returncode>{output['returncode']}</returncode> step {offset}"}]
+
+
+def records(tmp_path):
+    return [json.loads(line) for line in (tmp_path / "branches.jsonl").read_text().splitlines()]
+
+
+def test_branch_rolls_each_teacher_forward_and_restores_the_episode(tmp_path, monkeypatch):
+    session = make_session(tmp_path)
     asked = []
-
-    def fake_ask(model, provider, extra, messages, api_key=None):
-        asked.append((model, provider, api_key, [m.keys() for m in messages]))
-        return {"content": REPLY, "finish_reason": "stop", "reasoning_chars": 0, "seconds": 0.1}
-
-    monkeypatch.setattr(branch, "ask", fake_ask)
+    monkeypatch.setattr(branch, "ask", fake_ask(asked))
     brancher = Brancher(session, ["k=kimi@nebius", 'u=ultra@baseten{"top_k":-1}'], {"nebius": "K"}, 0, tmp_path)
     messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "t", "extra": {"x": 1}}]
-    spent = brancher.run(messages, turn=3)
+    spent = brancher.branch("failure", 3, messages, observe)
 
-    assert brancher.done and spent >= 0 and session.started >= 100.0
-    assert session.environment.commands == ["echo hi > made.txt"] * 2
-    assert not (workspace / "made.txt").exists() and (workspace / "notes.md").read_text() == "agent's file"
-    assert state.meter.usage.training_runs == 0
-    assert state.owned.owns_id("agent-run") and not state.owned.owns_id("run-from-branch")
-    assert not (tmp_path / "branch-backup").exists()
-    assert asked[0][2] == "K" and all("extra" not in keys for keys in asked[0][3])
-    records = [json.loads(line) for line in (tmp_path / "branches.jsonl").read_text().splitlines()]
-    assert [r["teacher"] for r in records] == ["k", "u"]
-    assert records[0]["executed"]["returncode"] == 0 and records[0]["executed"]["used"] == {"training_runs": 1}
+    assert spent >= 0 and session.started >= 100.0 and brancher.points == 1
+    assert len(session.environment.commands) == 6  # 3 steps per teacher
+    assert sorted(p.name for p in session.workspace.iterdir()) == ["notes.md"]
+    assert session.state.meter.usage.training_runs == 0
+    assert session.state.owned.owns_id("agent-run") and not session.state.owned.owns_id("run-from-branch-1")
+    assert not list(tmp_path.glob("branch-snapshot-*"))
+    model, key, prompt = asked[1]  # the kimi branch's second step sees its first action and its observation
+    assert model == "kimi" and key == "K" and all("extra" not in m for m in prompt)
+    assert prompt[-2] == {"role": "assistant", "content": REPLY, "reasoning_content": "think"}
+    assert prompt[-1]["content"].endswith("step 1")
+    got = records(tmp_path)
+    assert [(r["point"], r["teacher"], len(r["steps"])) for r in got] == [("failure", "k", 3), ("failure", "u", 3)]
+    assert got[0]["steps"][0]["executed"]["used"] == {"training_runs": 1}
+    assert got[0]["runs"]["created"] == 3
+
+
+def test_roll_stops_at_a_milestone(tmp_path, monkeypatch):
+    session = make_session(tmp_path, kind="optim_steps")
+    monkeypatch.setattr(branch, "ask", fake_ask([]))
+    brancher = Brancher(session, ["u=ultra@baseten"], {}, 0, tmp_path)
+    brancher.branch("failure", 1, [{"role": "system", "content": "s"}], observe)
+    assert len(records(tmp_path)[0]["steps"]) == 1
+
+
+def test_branch_from_an_earlier_state_returns_to_the_present(tmp_path, monkeypatch):
+    session = make_session(tmp_path)
+    monkeypatch.setattr(branch, "ask", fake_ask([]))
+    brancher = Brancher(session, ["u=ultra@baseten"], {}, 0, tmp_path, roll_steps=1)
+    before = brancher.snapshot()
+    (session.workspace / "later.txt").write_text("the agent's failed step")  # the episode moves on
+    session.state.meter.charge("dev_evals")
+    seen = []
+    session.environment.execute = lambda action: (
+        seen.append(sorted(p.name for p in session.workspace.iterdir())) or {"returncode": 0, "output": "ok"}
+    )
+    brancher.branch("before_failure", 2, [{"role": "system", "content": "s"}], observe, at=before)
+    assert seen == [["notes.md"]]  # the teacher acted in the earlier state
+    assert sorted(p.name for p in session.workspace.iterdir()) == ["later.txt", "notes.md"]
+    assert session.state.meter.usage.dev_evals == 1
+    Brancher.discard(before)
+
+
+class _Env:
+    """Commands named fail* return code 1; the submit marker ends the episode."""
+
+    def execute(self, action, cwd="", *, timeout=None):
+        command = action["command"]
+        if "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" in command:
+            raise Submitted({"role": "exit", "content": "", "extra": {"exit_status": "Submitted"}})
+        return {"output": command, "returncode": 1 if command.startswith("fail") else 0, "exception_info": ""}
+
+    def get_template_vars(self, **kwargs):
+        return kwargs
+
+    def serialize(self):
+        return {}
+
+
+class _Recorder(Brancher):
+    """Records where the agent branches; no teachers, no workspace."""
+
+    def __init__(self, late_after=None):
+        self.points, self.failures, self.late_done, self.calls = 0, 0, False, []
+        self.late_after = late_after
+        self.steps = 0
+
+    def snapshot(self):
+        return "snap"
+
+    @staticmethod
+    def discard(snap):
+        pass
+
+    def branch(self, kind, turn, messages, observe, at=None):
+        self.points += 1
+        self.calls.append((kind, turn, messages[-1]["role"], at))
+        return 0.0
+
+    def late_point(self):
+        self.steps += 1
+        return not self.late_done and self.late_after is not None and self.steps >= self.late_after
+
+
+def test_agent_branches_before_and_at_the_first_failures_only(tmp_path, monkeypatch):
+    commands = ("ls", "fail-a", "fail-b", "ls", "fail-c", "fail-d", "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT")
+    monkeypatch.setitem(run.SCRIPTED, "scripted-test", commands)
+    recorder = _Recorder()
+    agent = run.make_agent("scripted-test", "", _Env(), tmp_path / "t.json", {"step_limit": 20}, brancher=recorder)
+    assert agent.run(task="TASK")["exit_status"] == "Submitted"
+    assert recorder.calls == [
+        ("before_failure", 1, "user", "snap"),  # the state where the agent chose fail-a
+        ("failure", 2, "user", None),  # after fail-a's observation
+        ("failure", 3, "user", None),
+        ("failure", 5, "user", None),  # fail-c; fail-d is past MAX_FAILURES
+    ]
+
+
+def test_agent_branches_once_at_the_late_point(tmp_path, monkeypatch):
+    monkeypatch.setitem(
+        run.SCRIPTED, "scripted-test", ("ls", "ls", "ls", "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT")
+    )
+    recorder = _Recorder(late_after=2)
+    agent = run.make_agent("scripted-test", "", _Env(), tmp_path / "t.json", {"step_limit": 20}, brancher=recorder)
+    agent.run(task="TASK")
+    assert [c[0] for c in recorder.calls] == ["late"]

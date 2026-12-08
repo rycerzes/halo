@@ -134,6 +134,7 @@ def ask(model: str, provider: str, extra: dict, messages: list[dict], api_key: s
     return {
         "content": message.content or "",
         "reasoning_chars": len(reasoning),
+        "reasoning": reasoning,
         "finish_reason": choice.finish_reason,
         "completion_tokens": getattr(usage, "completion_tokens", None),
         "reasoning_tokens": getattr(getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None),
