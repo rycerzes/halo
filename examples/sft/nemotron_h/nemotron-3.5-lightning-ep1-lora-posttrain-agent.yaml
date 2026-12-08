@@ -37,9 +37,10 @@ lora_target_modules:
 - out_proj
 - up_proj
 - down_proj
-merge_expert_lora_on_save: false      # each save is the LoRA adapter (attention + experts, 1.75 GB); fold it into the
-                                      #   base where the model is served: scripts/after_training/merge_peft_adapters.py
-                                      #   --streaming (a merged save is 63 GB)
+merge_expert_lora_on_save: true       # each save is a servable merged checkpoint (63 GB) plus its resume adapter.
+                                      #   An adapter-only save does not merge afterwards in Halo 1.3.0: the
+                                      #   streaming merge looks the experts up as model.layers.*, the hub stores
+                                      #   them as backbone.layers.*, and it refuses all 5,888 expert tensors.
 
 # --- Attention & sequence ---
 packing: true
