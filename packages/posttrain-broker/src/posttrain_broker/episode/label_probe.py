@@ -100,13 +100,16 @@ def parse_teacher(spec: str) -> tuple[str, str, str, dict]:
 
 
 def ask(model: str, provider: str, extra: dict, messages: list[dict]) -> dict:
+    """One teacher reply to the state's messages as the harness sends them, earlier turns' `reasoning_content`
+    included: stripped of it, Kimi-K3.1-Pro on Nebius skipped reasoning on 4 of 8 calls at its own episode states,
+    against 0 of 8 with it (Dec 8)."""
     spec = PROVIDERS[provider]
     started = time.time()
     response = litellm.completion(
         model=f"openai/{model}",
         api_base=spec.base_url,
         api_key=os.environ[spec.key_variable],
-        messages=[{"role": m["role"], "content": m["content"]} for m in messages],
+        messages=messages,
         num_retries=3,
         timeout=900,
         **SAMPLING,
@@ -121,6 +124,7 @@ def ask(model: str, provider: str, extra: dict, messages: list[dict]) -> dict:
         "reasoning_chars": len(reasoning),
         "finish_reason": choice.finish_reason,
         "completion_tokens": getattr(usage, "completion_tokens", None),
+        "reasoning_tokens": getattr(getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None),
         "seconds": round(time.time() - started, 1),
     }
 
