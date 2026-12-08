@@ -16,7 +16,15 @@ episode:
     PB_GPU=B200 PB_SMOKE_LOAD_ONLY=1 PB_SMOKE_MODEL=nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 \
       PB_SMOKE_REVISION=bee7596271d1495f6992ae224aefde4410e816b8 modal run --detach deploy/modal/eval_smoke.py
 
-No secret is sent: the models are public and TuFT gets a throwaway key.
+No secret is sent: the models are public and TuFT gets a throwaway key. The exception is branched data collection:
+PB_SMOKE_BRANCH holds `--branch-teacher` specs separated by `|`, and then NEBIUS_API_KEY and BASETEN_API_KEY, if set
+locally, go to the container as a Modal secret made for this run (episodes take them out of their environment and
+blank their values from every output):
+
+    PB_GPU=B200:2 PB_SMOKE_MBS=8 PB_SMOKE_MAX_LORAS=16 PB_SMOKE_FRACTION=0.2 PB_SMOKE_SETTINGS=st_kind \
+      PB_SMOKE_EPISODES=2 PB_SMOKE_CONCURRENCY=2 PB_SMOKE_DEADLINE=7200 \
+      PB_SMOKE_BRANCH='kimi=moonshotai/Kimi-K3.1-Pro@nebius|ultra=...@baseten{...}' \
+      NEBIUS_API_KEY=... BASETEN_API_KEY=... modal run --detach deploy/modal/eval_smoke.py
 """
 
 import datetime
@@ -63,6 +71,7 @@ image = (
             "PB_SMOKE_REVISION": os.environ.get("PB_SMOKE_REVISION", ""),
             "PB_SMOKE_LOAD_ONLY": os.environ.get("PB_SMOKE_LOAD_ONLY", "0"),
             "PB_SMOKE_DEADLINE": str(DEADLINE),
+            "PB_SMOKE_BRANCH": os.environ.get("PB_SMOKE_BRANCH", ""),
         }
     )
 )
@@ -71,11 +80,17 @@ if modal.is_local():
         PACKAGE, "/opt/pb-src", ignore=[".venv", "**/__pycache__", "**/*.pyc", ".pytest_cache"]
     )
 app = modal.App("pb-eval-smoke", image=image)
+TEACHER_KEYS = ("NEBIUS_API_KEY", "BASETEN_API_KEY")
+secrets = (
+    [modal.Secret.from_dict({k: os.environ[k] for k in TEACHER_KEYS if os.environ.get(k)})]
+    if modal.is_local() and os.environ.get("PB_SMOKE_BRANCH")
+    else []
+)
 # Download and compile caches (cache_env.sh); PB_COLD=1 leaves them unused, to time a cold start.
 cache = modal.Volume.from_name("pb-hf-cache", create_if_missing=True)
 
 
-@app.function(gpu=GPU, cpu=16, memory=131072, timeout=DEADLINE + 300, volumes={"/cache": cache})
+@app.function(gpu=GPU, cpu=16, memory=131072, timeout=DEADLINE + 300, volumes={"/cache": cache}, secrets=secrets)
 def smoke(run: str) -> tuple[str, bytes]:
     """Streams the log as it comes; returns it and a tarball of /out (episode sockets left out)."""
     proc = subprocess.Popen(
@@ -121,6 +136,7 @@ def main(out: str = str(Path(tempfile.gettempdir()) / "posttrain-broker-modal"))
     started = datetime.datetime.now(datetime.UTC)
     model = os.environ.get("PB_SMOKE_MODEL", "") or "bf16"
     tag = model.rsplit("-", 1)[-1].lower() + ("-load" if os.environ.get("PB_SMOKE_LOAD_ONLY") == "1" else "")
+    tag += "-branch" if os.environ.get("PB_SMOKE_BRANCH") else ""
     run = f"eval-smoke-{GPU.lower().replace(':', 'x')}-{tag}-{started:%Y%m%dT%H%M%SZ}"
     print(f"run {run}: results also go to the Volume pb-hf-cache under runs/{run}")  # noqa: T201
     log, archive = smoke.remote(run)

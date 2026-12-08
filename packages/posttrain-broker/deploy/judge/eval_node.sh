@@ -66,8 +66,9 @@ fi
 
 # The image's variables serve its own vLLM: PYTHONPATH loads Halo's vLLM patches and UV_OVERRIDE pins its versions.
 # Neither may reach TuFT's torch and vLLM, or the broker's and sandbox's venvs.
+# Teacher keys (data collection with --branch-teacher only) reach the episodes, not TuFT or the installs.
 clean=(env -u PYTHONPATH -u UV_OVERRIDE -u UV_INDEX_STRATEGY -u UV_BREAK_SYSTEM_PACKAGES -u UV_COMPILE_BYTECODE
-  UV_EXCLUDE_NEWER="$PIN_DATE")
+  -u NEBIUS_API_KEY -u BASETEN_API_KEY UV_EXCLUDE_NEWER="$PIN_DATE")
 mkdir -p "$WORK" "$out"
 bash "$PKG/deploy/judge/install_bubblewrap.sh"
 python3 -m pip install -q --no-cache-dir --root-user-action=ignore "uv==$UV_VERSION"

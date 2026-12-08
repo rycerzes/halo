@@ -453,8 +453,9 @@ def arg_parser() -> argparse.ArgumentParser:
         "--branch-teacher",
         action="append",
         default=None,
-        help="name=model@provider{extra body json}: at the agent's first failed command, run this teacher's next "
-        "action in the episode's state, then restore it (branch.py); repeatable. Off in the eval",
+        help="name=model@provider{extra body json}: at up to 5 points (failed commands, the state before the first, "
+        "a late budget/submit point) roll this teacher forward a few actions in the episode's state, then restore it "
+        "(branch.py); repeatable; the provider's key comes from its usual variable. Off in the eval",
     )
     parser.add_argument(
         "--history-chars", type=int, default=HISTORY_CHARS, help="characters of earlier turns shown; 0 shows all"

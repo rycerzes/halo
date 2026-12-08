@@ -60,6 +60,12 @@ except Exception: print('ANSWER FAILED', raw[-500:])"
   exit 0
 fi
 
+BRANCH=()  # PB_SMOKE_BRANCH: --branch-teacher specs separated by | (data collection, not the eval)
+if [ -n "${PB_SMOKE_BRANCH:-}" ]; then
+  IFS='|' read -r -a specs <<< "$PB_SMOKE_BRANCH"
+  for spec in "${specs[@]}"; do BRANCH+=(--branch-teacher "$spec"); done
+  echo "branching with ${#specs[@]} teachers; keys present: $(for k in NEBIUS_API_KEY BASETEN_API_KEY; do [ -n "${!k:-}" ] && printf '%s ' $k; done)"
+fi
 EPISODES=${PB_SMOKE_EPISODES:-2} CONCURRENCY=${PB_SMOKE_CONCURRENCY:-4} MBS=${PB_SMOKE_MBS:-}
 LORAS=${PB_SMOKE_MAX_LORAS:-} FRACTION=${PB_SMOKE_FRACTION:-}
 section "eval: eval_node.sh, TuFT on GPU 1 (micro_batch_size ${MBS:-1}, max_loras ${LORAS:-8}, fraction ${FRACTION:-0.4}), ${PB_SMOKE_SETTINGS:-st_kind base_near}, $EPISODES each, $CONCURRENCY at a time"
@@ -68,7 +74,7 @@ s=$(t)
 bash deploy/judge/eval_node.sh --policy-url http://127.0.0.1:8000/v1 --seed 0 --out /out/eval --tuft-gpus 1 \
   --concurrency "$CONCURRENCY" ${MBS:+--tuft-micro-batch "$MBS"} ${LORAS:+--tuft-max-loras "$LORAS"} \
   ${FRACTION:+--tuft-sampling-fraction "$FRACTION"} -- --settings ${PB_SMOKE_SETTINGS:-st_kind base_near} \
-  --episodes "$EPISODES" --max-per-tuft "${PB_SMOKE_MAX_PER_TUFT:-4}" 2>&1 | tee /out/eval.log | \
+  --episodes "$EPISODES" --max-per-tuft "${PB_SMOKE_MAX_PER_TUFT:-4}" ${BRANCH[@]+"${BRANCH[@]}"} 2>&1 | tee /out/eval.log | \
   grep -E "^(PREFLIGHT|RESULT)|eval_node.sh"
 echo "eval_node rc=${PIPESTATUS[0]} $(( $(t) - s )) s"
 
@@ -80,6 +86,16 @@ for r in /out/eval/*/result.json; do
 import json,sys; r=json.load(open(sys.argv[1])); u=r.get('usage',{}).get('used',{})
 print(json.dumps({'episode': sys.argv[1].split('/')[-2], 'seconds': round(r.get('seconds') or 0), 'exit': r.get('exit_status'),
   'uplift': r.get('uplift'), 'reward': r.get('reward'), 'optim_steps': u.get('optim_steps'), 'failure': (r.get('failure') or {}).get('kind')}))" "$r"
+done
+for b in /out/eval/*/branches.jsonl; do
+  [ -f "$b" ] || continue
+  python3 -c "
+import json,sys
+for l in open(sys.argv[1]):
+    r=json.loads(l); s=r.get('steps') or []
+    print(json.dumps({'episode': sys.argv[1].split('/')[-2], 'point': r['point'], 'turn': r['turn'], 'teacher': r['teacher'],
+      'seconds': r.get('seconds'), 'steps': len(s), 'rcs': [(x.get('executed') or {}).get('returncode') for x in s],
+      'errors': [x['error'][:80] for x in s if 'error' in x], 'runs': r.get('runs')}))" "$b"
 done
 # What the handoff asks besides times: checkpoint disk (every RL step saves an adapter, nothing removes them),
 # training requests TuFT refused (HTTP 422, e.g. out of memory), and episodes lost to infrastructure.

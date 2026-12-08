@@ -193,9 +193,11 @@ class Brancher:
         try:
             for name, model, provider, extra in self.teachers:
                 self.restore(start)
+                teacher_started = time.monotonic()
                 steps = self._roll(name, model, provider, extra, messages, observe)
                 leaked = self._owned() - start.owned
                 record = {"point": kind, "turn": turn, "teacher": name, "steps": steps, "runs": self.unload(leaked)}
+                record["seconds"] = round(time.monotonic() - teacher_started, 1)
                 self._write(record)
         finally:
             self.restore(here)
