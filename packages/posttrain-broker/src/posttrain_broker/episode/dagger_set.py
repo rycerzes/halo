@@ -1,8 +1,12 @@
 """DAgger rows from branched episodes: at each state where teachers branched, the label that made progress.
 
-    python -m posttrain_broker.episode.dagger_set <out dir> <results dir>... [--prefer ultra] [--include-late] \\
-        [--reasoning none|teacher] [--test-fraction 0.05] \\
-        [--tokenizer nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 --max-length 16384]
+    python -m posttrain_broker.episode.dagger_set <out dir> <results dir>... [--candidates DIR] [--nll scores.jsonl] \\
+        [--keep-reasoning ultra] [--other-reasoning drop|empty] [--prefer ultra] [--include-late] \\
+        [--test-fraction 0.05] [--tokenizer nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 --max-length 16384]
+
+Two passes when the student's likelihood breaks ties: `--candidates DIR` writes every usable label as
+`label_probe score` reads it (`states.jsonl`, `labels.jsonl`); score them with the student on vLLM
+(`deploy/modal/score_labels.py`), then rerun with `--nll scores.jsonl`.
 
 Reads every episode folder with a `branches.jsonl` (`run.py --branch-teacher`, `branch.py`). Writes:
 - `labels.jsonl`: one line per branch point, every teacher's roll with its progress level, and the choice;
@@ -21,12 +25,21 @@ A roll's progress level (`progress`), from what its executed steps did:
 - 0: a step failed and nothing later succeeded at level 2, or the first reply had no action, failed its static
   checks (`label_probe.check`) or its command failed. The first reply is what is trained, so it must succeed itself;
   a first step that only reads (`budget`, `ls`) still takes the roll's level, a known weakness.
-A label is usable at level 2 or more. Return code 0 alone is not progress (`ls` succeeds). The higher level wins; at a
-tie the `--prefer`red teacher wins (default ultra: Lightning finds its replies more likely,
-`measurements/label-probe.md` in the notes repo). The trained target is the chosen teacher's first reply: its
-visible text and action, with no reasoning by default (`--reasoning teacher` keeps the teacher's), its action block
-closed and the teacher's name rewritten as in `sft_set.py`. Late points (budget and submit decisions) are left out
-unless `--include-late`: a roll of at most 3 steps can't show whether submitting then was right.
+A label is usable at level 2 or more. Among usable labels at one state the order is (AggreVaTe's cost-to-go, then
+GRAPE's fit to the student): the higher level; then fewer steps in the roll (a roll that spends a step on `budget`
+before training costs more of the clock); then the lower mean NLL per token the student assigns the reply's visible
+content (`--nll`); then the `--prefer`red teacher (default ultra: Lightning finds its replies more likely,
+`measurements/label-probe.md` in the notes repo). Return code 0 alone is not progress (`ls` succeeds).
+
+The trained target is the chosen teacher's first reply: its visible text and action, its action block closed and the
+teacher's name rewritten as in `sft_set.py`. Its reasoning: a teacher in `--keep-reasoning` (default ultra, the
+student's own family) keeps its reasoning; for any other teacher the row is dropped (`--other-reasoning drop`, the
+default) or kept with empty reasoning (`empty`). Lightning is a reasoning model and its template renders empty
+reasoning as `<think></think>`; trained on such rows a reasoning model learns to stop reasoning (Crusoe, "Preserving
+the trace", 2026: valid reasoning 100% -> 0% on Qwen3-4B-Thinking), and Kimi's reasoning cost Lightning 3.84
+nats/token in arm A. The summary reports the share of rows with empty reasoning. Late points (budget and submit
+decisions) are left out unless `--include-late`: a roll of at most 3 steps can't show whether submitting then was
+right.
 """
 
 import argparse
@@ -85,23 +98,34 @@ def state_messages(trajectory: dict, turn: int) -> list[dict]:
     return [_clean(m) for m in visible_history(messages[:end], history_chars)]
 
 
-def target(step: dict, reasoning: str) -> tuple[dict | None, str]:
+def target(step: dict, keep_reasoning: bool) -> tuple[dict | None, str]:
     """(the trained assistant message, "" or why it was refused)."""
     content, _ = close_fence(step.get("content") or "")
     content, _ = first_person(content)
-    thought = first_person(step.get("reasoning") or "")[0] if reasoning == "teacher" else ""
+    thought = first_person(step.get("reasoning") or "")[0] if keep_reasoning else ""
     if NAMES_TEACHER.search(content + thought) or OTHER_NAMES.search(content + thought):
         return None, "names_teacher"
     return {"role": "assistant", "content": content, "reasoning_content": thought}, ""
 
 
-def choose(rolls: dict[str, list[dict]], prefer: str) -> tuple[str | None, dict[str, int]]:
+def state_id(episode: str, point: dict) -> str:
+    return f"{episode}:{point['point']}:{point['turn']}"
+
+
+def choose(
+    rolls: dict[str, list[dict]], prefer: str, nll: dict[str, float] | None = None
+) -> tuple[str | None, dict[str, int]]:
+    """(the chosen teacher or None, each teacher's level), in the order of the module docstring."""
     levels = {name: progress(steps) for name, steps in rolls.items()}
-    best = max(levels.values(), default=0)
-    if best < USABLE:
+    usable = [name for name, level in levels.items() if level >= USABLE]
+    if not usable:
         return None, levels
-    tied = [name for name, level in levels.items() if level == best]
-    return (prefer if prefer in tied else sorted(tied)[0]), levels
+    nll = nll or {}
+
+    def key(name: str) -> tuple:
+        return (-levels[name], len(rolls[name]), nll.get(name, float("inf")), name != prefer, name)
+
+    return min(usable, key=key), levels
 
 
 def episode_points(episode: Path) -> list[dict]:
@@ -121,7 +145,10 @@ def main() -> None:
     parser.add_argument("results", type=Path, nargs="+")
     parser.add_argument("--prefer", default="ultra", help="teacher that wins a tie")
     parser.add_argument("--include-late", action="store_true")
-    parser.add_argument("--reasoning", choices=("none", "teacher"), default="none")
+    parser.add_argument("--keep-reasoning", action="append", default=None, help="teachers whose reasoning trains")
+    parser.add_argument("--other-reasoning", choices=("drop", "empty"), default="drop")
+    parser.add_argument("--candidates", type=Path, default=None, help="write usable labels for `label_probe score`")
+    parser.add_argument("--nll", type=Path, default=None, help="`label_probe score` output for those candidates")
     parser.add_argument("--test-fraction", type=float, default=0.05)
     parser.add_argument("--tokenizer", default=None)
     parser.add_argument("--max-length", type=int, default=None)
@@ -129,6 +156,17 @@ def main() -> None:
     if (args.tokenizer is None) != (args.max_length is None):
         parser.error("--tokenizer and --max-length go together")
     count = token_counter(args.tokenizer) if args.tokenizer else None
+    keep = set(args.keep_reasoning or ["ultra"])
+    nll: dict[str, dict[str, float]] = {}
+    if args.nll:
+        for line in args.nll.read_text().splitlines():
+            if line.startswith("{"):
+                score = json.loads(line)
+                nll.setdefault(score["state"], {})[score["teacher"]] = score["content_nll"]
+    candidates = None
+    if args.candidates:
+        args.candidates.mkdir(parents=True, exist_ok=True)
+        candidates = {n: (args.candidates / f"{n}.jsonl").open("w") for n in ("states", "labels")}
     args.out.mkdir(parents=True, exist_ok=True)
     stats, by_teacher, pairs = Counter(), Counter(), Counter()
     files = {name: (args.out / f"{name}.jsonl").open("w") for name in ("labels", "train", "test")}
@@ -142,13 +180,37 @@ def main() -> None:
             split = "test" if in_test(episode.name, args.test_fraction) else "train"
             for point in episode_points(episode):
                 stats[f"points/{point['point']}"] += 1
-                chosen, levels = choose(point["rolls"], args.prefer)
+                sid = state_id(episode.name, point)
+                chosen, levels = choose(point["rolls"], args.prefer, nll.get(sid))
+                usable = [name for name, level in levels.items() if level >= USABLE]
+                if candidates is not None and usable:
+                    prompt = [*map(uniform, state_messages(trajectory, point["turn"]))]
+                    candidates["states"].write(json.dumps({"state": sid, "prompt": prompt}) + "\n")
+                    for name in usable:
+                        first = point["rolls"][name][0]
+                        label = {
+                            "state": sid,
+                            "teacher": name,
+                            "content": first.get("content") or "",
+                            "check": first.get("check") or {"format_ok": True},
+                        }
+                        candidates["labels"].write(json.dumps(label) + "\n")
+                    stats["candidate_states"] += 1
+                    stats["candidate_ties"] += len(usable) > 1
                 for name, level in levels.items():
                     by_teacher[f"{name}/level{level}"] += 1
                 if set(levels) >= {"kimi", "ultra"}:
                     k, u = levels["kimi"], levels["ultra"]
                     pairs["kimi_better" if k > u else "ultra_better" if u > k else f"tie_level{k}"] += 1
-                record = {"episode": episode.name, "setting": setting, **point, "levels": levels, "chosen": chosen}
+                record = {
+                    "episode": episode.name,
+                    "setting": setting,
+                    "state": sid,
+                    **point,
+                    "levels": levels,
+                    "nll": nll.get(sid),
+                    "chosen": chosen,
+                }
                 files["labels"].write(json.dumps(record) + "\n")
                 if chosen is None:
                     stats["no_usable_label"] += 1
@@ -156,7 +218,10 @@ def main() -> None:
                 if point["point"] == "late" and not args.include_late:
                     stats["skipped_late"] += 1
                     continue
-                message, refused = target(point["rolls"][chosen][0], args.reasoning)
+                if chosen not in keep and args.other_reasoning == "drop":
+                    stats[f"dropped_reasoning_policy/{chosen}"] += 1
+                    continue
+                message, refused = target(point["rolls"][chosen][0], chosen in keep)
                 if message is None:
                     stats[f"dropped_{refused}"] += 1
                     continue
@@ -178,9 +243,16 @@ def main() -> None:
                 stats[f"rows/{split}"] += 1
                 stats[f"rows_by_teacher/{chosen}"] += 1
                 stats[f"rows_by_setting/{setting}"] += 1
-    for handle in files.values():
+                stats["rows_empty_reasoning"] += not message["reasoning_content"]
+    for handle in [*files.values(), *(candidates or {}).values()]:
         handle.close()
-    summary = {"stats": dict(sorted(stats.items())), "levels": dict(sorted(by_teacher.items())), "pairs": dict(pairs)}
+    rows = stats["rows/train"] + stats["rows/test"]
+    summary = {
+        "stats": dict(sorted(stats.items())),
+        "levels": dict(sorted(by_teacher.items())),
+        "pairs": dict(pairs),
+        "empty_reasoning_share": round(stats["rows_empty_reasoning"] / rows, 3) if rows else None,
+    }
     (args.out / "summary.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps(summary))  # noqa: T201
 

@@ -33,11 +33,15 @@ def test_progress_levels():
     assert progress([]) == 0
 
 
-def test_choose_prefers_the_higher_level_then_the_preferred_teacher():
+def test_choose_orders_by_level_then_steps_then_nll_then_preference():
     ran = [step("cat > t.py"), step("python3 t.py")]
     trained = [step("python3 t.py", used={"optim_steps": 1})]
+    slow = [step("budget"), step("python3 t.py", used={"optim_steps": 1})]
     assert choose({"kimi": trained, "ultra": ran}, "ultra") == ("kimi", {"kimi": 3, "ultra": 2})
+    assert choose({"kimi": trained, "ultra": slow}, "ultra")[0] == "kimi"  # fewer steps to the milestone
     assert choose({"kimi": trained, "ultra": trained}, "ultra")[0] == "ultra"
+    assert choose({"kimi": trained, "ultra": trained}, "ultra", {"kimi": 0.2, "ultra": 0.4})[0] == "kimi"
+    assert choose({"kimi": trained, "ultra": trained}, "ultra", {"kimi": 0.2})[0] == "kimi"  # unscored loses
     assert choose({"kimi": [step("ls")], "ultra": [step("ls")]}, "ultra")[0] is None
 
 
@@ -59,20 +63,19 @@ def test_state_is_the_messages_before_the_decision():
     assert all("extra" not in m for m in state_messages(trajectory, 2))
 
 
-def test_target_closes_the_fence_drops_reasoning_and_refuses_teacher_names():
-    message, why = target({"content": "x\n\n```mswea_bash_command\nls", "reasoning": "think"}, "none")
+def test_target_closes_the_fence_keeps_reasoning_only_when_asked_and_refuses_teacher_names():
+    message, why = target({"content": "x\n\n```mswea_bash_command\nls", "reasoning": "think"}, False)
     assert why == "" and message == {
         "role": "assistant",
         "content": "x\n\n```mswea_bash_command\nls\n```",
         "reasoning_content": "",
     }
-    assert target({"content": "ok", "reasoning": "think"}, "teacher")[0]["reasoning_content"] == "think"
-    assert target({"content": "As Kimi, I will run it"}, "none")[0]["content"].startswith("I will")
-    assert target({"content": "Kimi said so"}, "none") == (None, "names_teacher")
+    assert target({"content": "ok", "reasoning": "think"}, True)[0]["reasoning_content"] == "think"
+    assert target({"content": "As Kimi, I will run it"}, False)[0]["content"].startswith("I will")
+    assert target({"content": "Kimi said so"}, False) == (None, "names_teacher")
 
 
-def test_main_writes_rows_for_usable_labels(tmp_path, monkeypatch):
-    results = tmp_path / "results"
+def write_episode(results):
     episode = results / "eval-st_kind-policy-s1"
     episode.mkdir(parents=True)
     (episode / "result.json").write_text(json.dumps({"setting": "st_kind"}))
@@ -90,18 +93,71 @@ def test_main_writes_rows_for_usable_labels(tmp_path, monkeypatch):
             }
         )
     )
-    trained = [step("python3 t.py", used={"optim_steps": 1})]
+    trained = [{**step("python3 t.py", used={"optim_steps": 1}), "reasoning": "think"}]
     lines = [
         {"point": "failure", "turn": 1, "teacher": "kimi", "steps": trained},
         {"point": "failure", "turn": 1, "teacher": "ultra", "steps": [step("ls")]},
+        {"point": "before_failure", "turn": 0, "teacher": "kimi", "steps": trained},
+        {"point": "before_failure", "turn": 0, "teacher": "ultra", "steps": trained},
         {"point": "late", "turn": 1, "teacher": "ultra", "steps": trained},
     ]
     (episode / "branches.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n")
-    out = tmp_path / "out"
-    monkeypatch.setattr("sys.argv", ["dagger_set", str(out), str(results), "--test-fraction", "0"])
+
+
+def run_main(monkeypatch, *args):
+    monkeypatch.setattr("sys.argv", ["dagger_set", *map(str, args), "--test-fraction", "0"])
     dagger_set.main()
-    rows = [json.loads(x) for x in (out / "train.jsonl").read_text().splitlines()]
-    assert len(rows) == 1 and rows[0]["teacher"] == "kimi" and rows[0]["point"] == "failure"
-    assert [m["content"] for m in rows[0]["messages"][:-1]] == ["s", "task", "a0", "<returncode>1</returncode>"]
-    summary = json.loads((out / "summary.json").read_text())
-    assert summary["stats"]["skipped_late"] == 1 and summary["pairs"] == {"kimi_better": 1}
+
+
+def test_main_keeps_ultra_reasoning_and_drops_kimi_rows_by_default(tmp_path, monkeypatch):
+    write_episode(tmp_path / "results")
+    run_main(monkeypatch, tmp_path / "out", tmp_path / "results")
+    rows = [json.loads(x) for x in (tmp_path / "out" / "train.jsonl").read_text().splitlines()]
+    assert [(r["point"], r["teacher"]) for r in rows] == [("before_failure", "ultra")]
+    assert rows[0]["messages"][-1]["reasoning_content"] == "think"
+    assert [m["content"] for m in rows[0]["messages"][:-1]] == ["s", "task"]
+    summary = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert summary["stats"]["skipped_late"] == 1 and summary["stats"]["dropped_reasoning_policy/kimi"] == 1
+    assert summary["pairs"] == {"kimi_better": 1, "tie_level3": 1} and summary["empty_reasoning_share"] == 0.0
+
+
+def test_main_empty_reasoning_option_and_candidates_then_nll(tmp_path, monkeypatch):
+    write_episode(tmp_path / "results")
+    run_main(
+        monkeypatch,
+        tmp_path / "out",
+        tmp_path / "results",
+        "--other-reasoning",
+        "empty",
+        "--candidates",
+        tmp_path / "cand",
+    )
+    rows = [json.loads(x) for x in (tmp_path / "out" / "train.jsonl").read_text().splitlines()]
+    assert [(r["point"], r["teacher"], r["messages"][-1]["reasoning_content"]) for r in rows] == [
+        ("failure", "kimi", ""),
+        ("before_failure", "ultra", "think"),
+    ]
+    assert json.loads((tmp_path / "out" / "summary.json").read_text())["empty_reasoning_share"] == 0.5
+    states = [json.loads(x) for x in (tmp_path / "cand" / "states.jsonl").read_text().splitlines()]
+    labels = [json.loads(x) for x in (tmp_path / "cand" / "labels.jsonl").read_text().splitlines()]
+    assert [s["state"] for s in states] == [
+        "eval-st_kind-policy-s1:failure:1",
+        "eval-st_kind-policy-s1:before_failure:0",
+        "eval-st_kind-policy-s1:late:1",
+    ]
+    assert [(lab["state"].split(":")[1], lab["teacher"]) for lab in labels] == [
+        ("failure", "kimi"),
+        ("before_failure", "kimi"),
+        ("before_failure", "ultra"),
+        ("late", "ultra"),
+    ]
+    scores = tmp_path / "scores.jsonl"
+    scores.write_text(
+        "\n".join(
+            json.dumps({"state": "eval-st_kind-policy-s1:before_failure:0", "teacher": t, "content_nll": v})
+            for t, v in (("kimi", 0.1), ("ultra", 0.5))
+        )
+    )
+    run_main(monkeypatch, tmp_path / "out2", tmp_path / "results", "--other-reasoning", "empty", "--nll", scores)
+    rows = [json.loads(x) for x in (tmp_path / "out2" / "train.jsonl").read_text().splitlines()]
+    assert [(r["point"], r["teacher"]) for r in rows] == [("failure", "kimi"), ("before_failure", "kimi")]
