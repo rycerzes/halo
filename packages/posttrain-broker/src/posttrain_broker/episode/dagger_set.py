@@ -177,9 +177,10 @@ def main() -> None:
     rationales: dict[str, str] = {}
     if args.rationales:
         for line in args.rationales.read_text().splitlines():
-            if line.startswith("{") and (item := json.loads(line)).get("reasoning"):
-                if not HINT_LEAK.search(item["reasoning"]):  # a rationale that mentions the hint isn't trained
-                    rationales[item["state"]] = item["reasoning"]
+            # a rationale that mentions the hint isn't trained
+            item = json.loads(line) if line.startswith("{") else {}
+            if item.get("reasoning") and not HINT_LEAK.search(item["reasoning"]):
+                rationales[item["state"]] = item["reasoning"]
     hints = None
     if args.rationalize:
         args.rationalize.mkdir(parents=True, exist_ok=True)
