@@ -68,7 +68,7 @@ s=$(t)
 bash deploy/judge/eval_node.sh --policy-url http://127.0.0.1:8000/v1 --seed 0 --out /out/eval --tuft-gpus 1 \
   --concurrency "$CONCURRENCY" ${MBS:+--tuft-micro-batch "$MBS"} ${LORAS:+--tuft-max-loras "$LORAS"} \
   ${FRACTION:+--tuft-sampling-fraction "$FRACTION"} -- --settings ${PB_SMOKE_SETTINGS:-st_kind base_near} \
-  --episodes "$EPISODES" 2>&1 | tee /out/eval.log | \
+  --episodes "$EPISODES" --max-per-tuft "${PB_SMOKE_MAX_PER_TUFT:-4}" 2>&1 | tee /out/eval.log | \
   grep -E "^(PREFLIGHT|RESULT)|eval_node.sh"
 echo "eval_node rc=${PIPESTATUS[0]} $(( $(t) - s )) s"
 
@@ -81,6 +81,11 @@ import json,sys; r=json.load(open(sys.argv[1])); u=r.get('usage',{}).get('used',
 print(json.dumps({'episode': sys.argv[1].split('/')[-2], 'seconds': round(r.get('seconds') or 0), 'exit': r.get('exit_status'),
   'uplift': r.get('uplift'), 'reward': r.get('reward'), 'optim_steps': u.get('optim_steps'), 'failure': (r.get('failure') or {}).get('kind')}))" "$r"
 done
+# What the handoff asks besides times: checkpoint disk (every RL step saves an adapter, nothing removes them),
+# training requests TuFT refused (HTTP 422, e.g. out of memory), and episodes lost to infrastructure.
+echo "TuFT checkpoint disk: $(du -sh ${PB_WORK:-/opt/pb}/tuft-*/ckpt 2>/dev/null | tr '\t\n' ' ')"
+echo "TuFT HTTP 422 responses: $(cat /out/eval/tuft-*.log 2>/dev/null | grep -c -E '" 422|status_code=422| 422 Unprocessable')"
+grep -h -i -E "out of memory" /out/eval/tuft-*.log 2>/dev/null | cut -c1-300 | head -3
 echo "peak GPU memory (MiB) per GPU: $(awk -F', ' '{gsub(/ MiB/,"",$3); if ($3>m[$2]) m[$2]=$3} END {for (g in m) printf "gpu%s=%s ", g, m[g]}' /out/gpu-memory.csv)"
 probe
 kill $SAMPLER $VLLM 2>/dev/null
