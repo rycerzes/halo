@@ -306,7 +306,7 @@ def test_hinted_workspace_adds_the_starter(tmp_path):
 
 
 def test_memory_prelude_caps_each_commands_data_and_can_be_off():
-    assert memory_prelude(512) == "ulimit -d 524288\n"
+    assert memory_prelude(512) == "ulimit -d 524288\nulimit -v 524288\n"
     assert memory_prelude(0) == "" and memory_prelude(None) == ""
     assert COMMAND_MEMORY_MB == 8192
 

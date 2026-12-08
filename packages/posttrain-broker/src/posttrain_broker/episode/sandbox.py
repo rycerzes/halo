@@ -30,9 +30,14 @@ memory and the OOM killer took the episode process with it, so the episode left 
 
 
 def memory_prelude(memory_mb: int | None) -> str:
-    """Shell that caps the command's data (RLIMIT_DATA, which counts private anonymous mappings since Linux 4.7, so
-    a large allocation fails with MemoryError instead of exhausting the host); empty for no cap."""
-    return f"ulimit -d {memory_mb * 1024}\n" if memory_mb else ""
+    """Shell that caps the command's data and address space, so a large allocation fails with MemoryError instead of
+    exhausting the host; empty for no cap. RLIMIT_DATA alone is not enough: gVisor (Modal) ignores it, where a 4 GB
+    allocation passed a 2 GB `ulimit -d`; RLIMIT_AS holds there, and the sandbox's libraries (tinker, numpy,
+    transformers' tokenizers, 32 threads) ran under 8 GB of it (Dec 8)."""
+    if not memory_mb:
+        return ""
+    kb = memory_mb * 1024
+    return f"ulimit -d {kb}\nulimit -v {kb}\n"
 
 
 def sandbox_env(base_model: str, workspace: Path, python_bin: Path, hf_home: Path | None) -> dict[str, str]:
