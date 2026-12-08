@@ -81,11 +81,14 @@ if modal.is_local():
     )
 app = modal.App("pb-eval-smoke", image=image)
 TEACHER_KEYS = ("NEBIUS_API_KEY", "BASETEN_API_KEY")
-secrets = (
-    [modal.Secret.from_dict({k: os.environ[k] for k in TEACHER_KEYS if os.environ.get(k)})]
+# Always one secret, so the function has the same dependencies locally and in the container (Modal refuses to start
+# it otherwise); it holds the teacher keys only when launched locally for branched collection.
+teacher_keys = (
+    {k: os.environ[k] for k in TEACHER_KEYS if os.environ.get(k)}
     if modal.is_local() and os.environ.get("PB_SMOKE_BRANCH")
-    else []
+    else {}
 )
+secrets = [modal.Secret.from_dict(teacher_keys)]
 # Download and compile caches (cache_env.sh); PB_COLD=1 leaves them unused, to time a cold start.
 cache = modal.Volume.from_name("pb-hf-cache", create_if_missing=True)
 
