@@ -6,7 +6,8 @@
 The judges run it on the base model and on ours with the same seed. The seed expands into `--episodes` paired
 episodes per setting (every setting by default: the training settings and the held-out families), each with an
 episode seed derived from the judge's seed and the setting, so the two runs see the same tasks and items. Episodes
-run `--concurrency` at a time. One whose services failed is run again once. The last line printed is
+run `--concurrency` at a time, each on one of the `--tuft-url` servers (one per GPU), at most `--max-per-tuft` per
+server; `summary.json` records which. One whose services failed is run again once. The last line printed is
 `RESULT {json}`: mean reward and uplift over the training settings and over the held-out ones, the submission rate,
 and the per-setting summary from `report.py`. Before any episode, `preflight.py`'s checks run on the episodes'
 arguments; on a failure the RESULT line names it and the exit code is 2.
@@ -15,9 +16,13 @@ arguments; on a failure the RESULT line names it and the exit code is 2.
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
+import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -50,21 +55,93 @@ def plan(judge_seed: int, settings: list[str], episodes: int, label: str) -> dic
     return out
 
 
-def run_episode(folder: Path, args: list[str], passthrough: list[str], attempts: int = 2) -> int:
-    """Run one episode in a subprocess; rerun it once if its services failed. Returns the last exit code."""
-    code = 0
+POISONED_SERVER = "unsupported LoRA weight"
+"""vLLM's refusal of an adapter. Seen on Dec 7 (teach3): once one TuFT server refused an adapter, every later adapter
+load on that server failed too, until it was redeployed (4 episodes on that server, 0 on the other)."""
+
+
+class NoTuftServer(RuntimeError):
+    """Every TuFT server is quarantined: no episode can run."""
+
+
+class TuftPool:
+    """The TuFT servers and the episodes each one holds. An episode leases the least busy server that has room
+    (fewer than `max_per_server` episodes) for its whole life, scoring included, since its checkpoints live on that
+    server; a rerun leases again. With at most as many episodes at once as servers, no server ever holds two. A
+    quarantined server is leased no more; with every server quarantined, leasing raises NoTuftServer."""
+
+    def __init__(self, urls: list[str], max_per_server: int):
+        self.urls = list(urls)
+        self.max_per_server = max_per_server
+        self.held = dict.fromkeys(self.urls, 0)
+        self.quarantined: list[str] = []
+        self._free = threading.Condition()
+
+    def quarantine(self, url: str) -> None:
+        with self._free:
+            if url not in self.quarantined:
+                self.quarantined.append(url)
+            self._free.notify_all()
+
+    @contextmanager
+    def lease(self) -> Iterator[str]:
+        with self._free:
+
+            def usable() -> list[str]:
+                return [u for u in self.urls if u not in self.quarantined]
+
+            self._free.wait_for(lambda: not usable() or min(self.held[u] for u in usable()) < self.max_per_server)
+            if not usable():
+                raise NoTuftServer(f"every TuFT server is quarantined: {self.quarantined}")
+            url = min(usable(), key=lambda u: self.held[u])
+            self.held[url] += 1
+        try:
+            yield url
+        finally:
+            with self._free:
+                self.held[url] -= 1
+                self._free.notify()
+
+
+def failure_text(out: Path) -> str:
+    """The recorded failure of an episode attempt, or "" if it has none."""
+    try:
+        return str(json.loads((out / "result.json").read_text()).get("failure") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def run_episode(
+    folder: Path, args: list[str], passthrough: list[str], servers: TuftPool, attempts: int = 2
+) -> tuple[int, list[str]]:
+    """Run one episode in a subprocess on a leased TuFT server; rerun it once, on any free server, if its services
+    failed. A server that refused to load the episode's adapter (`POISONED_SERVER`) is quarantined first, so the rerun
+    and every later episode go elsewhere. With every server quarantined the episode is an infra failure and is not
+    run, so the eval still ends with its RESULT line. Returns the last exit code and the server of each attempt."""
+    code, used = 0, []
+    log_path = folder.parent / f"{folder.name}.log"
     for attempt in range(attempts):
         out = folder if attempt == 0 else folder.with_name(f"{folder.name}.retry{attempt}")
-        command = [sys.executable, "-m", "posttrain_broker.episode.run", *args, *passthrough, "--out", str(out)]
-        with (folder.parent / f"{folder.name}.log").open("a") as log:
-            code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False).returncode
+        try:
+            with servers.lease() as url:
+                used.append(url)
+                command = [sys.executable, "-m", "posttrain_broker.episode.run", *args, *passthrough]
+                command += ["--tuft-url", url, "--out", str(out)]
+                with log_path.open("a") as log:
+                    code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False).returncode
+        except NoTuftServer as error:
+            with log_path.open("a") as log:
+                log.write(f"not run: {error}\n")
+            return INFRA_EXIT, used
+        if code == INFRA_EXIT and POISONED_SERVER in failure_text(out):
+            servers.quarantine(url)
         if code != INFRA_EXIT:
             if out != folder:  # keep the scored attempt under the planned name
                 if folder.exists():
                     folder.rename(folder.with_name(f"{folder.name}.infra"))
                 out.rename(folder)
             break
-    return code
+    return code, used
 
 
 def summarize(root: Path, planned: set[str]) -> dict:
@@ -89,14 +166,15 @@ def summarize(root: Path, planned: set[str]) -> dict:
     }
 
 
-def preflight_checks(passthrough: list[str], client: httpx.Client) -> list[preflight.Check]:
-    """The preflight for the episodes `passthrough` describes: no vLLM check for a scripted agent, and no jail checks
-    in local mode, which runs no sandbox."""
+def preflight_checks(passthrough: list[str], tuft_urls: list[str], client: httpx.Client) -> list[preflight.Check]:
+    """The preflight for the episodes `passthrough` describes, with every TuFT server: no vLLM check for a scripted
+    agent, and no jail checks in local mode, which runs no sandbox. Without --agent-provider the vLLM check also sends
+    one completion with AGENT_API_KEY, the key the episodes will use."""
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--sandbox-python", type=Path, default=None)
     parser.add_argument("--agent-model", default=None)
     parser.add_argument("--agent-api-base", default=None)
-    parser.add_argument("--tuft-url", default="http://localhost:10610")
+    parser.add_argument("--agent-provider", default=None)
     parser.add_argument("--base-model", default="Qwen/Qwen3-0.6B")
     parser.add_argument("--local", action="store_true")
     episode, _ = parser.parse_known_args(passthrough)
@@ -107,7 +185,8 @@ def preflight_checks(passthrough: list[str], client: httpx.Client) -> list[prefl
         sandbox_python=episode.sandbox_python,
         agent_model=episode.agent_model,
         agent_api_base=episode.agent_api_base,
-        tuft_urls=[episode.tuft_url],
+        tuft_urls=tuft_urls,
+        agent_api_key=None if episode.agent_provider else os.environ.get("AGENT_API_KEY", "").strip(),
         base_model=episode.base_model,
         skip=skip,
         client=client,
@@ -127,31 +206,57 @@ def main() -> None:
         help="episodes at once; at most --max-per-tuft per TuFT server",
     )
     parser.add_argument("--max-per-tuft", type=int, default=MAX_EPISODES_PER_TUFT)
+    parser.add_argument(
+        "--tuft-url",
+        nargs="+",
+        action="extend",
+        default=None,
+        help="one or more TuFT servers, one per GPU, listed or repeated (default http://localhost:10610); each "
+        "episode leases one for its whole life",
+    )
     parser.add_argument("--label", default="policy", help="arm name in the episode folders (a-z, 0-9, _)")
     args, passthrough = parser.parse_known_args()
-    tuft_servers = max(1, passthrough.count("--tuft-url"))
+    args.tuft_url = args.tuft_url or ["http://localhost:10610"]
+    tuft_servers = len(args.tuft_url)
     if not 1 <= args.concurrency <= args.max_per_tuft * tuft_servers:
         parser.error(
             f"--concurrency {args.concurrency}: at most {args.max_per_tuft} episodes per TuFT server "
             f"({tuft_servers} given; see MAX_EPISODES_PER_TUFT)"
         )
+    if len(set(args.tuft_url)) != tuft_servers:
+        parser.error("--tuft-url: the same server is given twice")
     if "--out" in passthrough or "--setting" in passthrough or "--seed" in passthrough:
         parser.error("--out, --setting and --seed are set per episode")
     args.out.mkdir(parents=True, exist_ok=True)
     with httpx.Client() as client:
         try:
-            preflight.run(preflight_checks(passthrough, client))
+            preflight.run(preflight_checks(passthrough, args.tuft_url, client))
         except preflight.PreflightError as error:
             print("RESULT " + json.dumps({"seed": args.seed, "preflight_failed": str(error)}), flush=True)  # noqa: T201
             sys.exit(PREFLIGHT_EXIT)
     episodes = plan(args.seed, args.settings, args.episodes, args.label)
+    servers = TuftPool(args.tuft_url, args.max_per_tuft)
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        codes = list(
-            pool.map(lambda item: run_episode(args.out / item[0], item[1], passthrough), sorted(episodes.items()))
+        runs = dict(
+            zip(
+                sorted(episodes),
+                pool.map(
+                    lambda item: run_episode(args.out / item[0], item[1], passthrough, servers),
+                    sorted(episodes.items()),
+                ),
+                strict=True,
+            )
         )
-    summary = {"seed": args.seed, "exit_codes": sorted(set(codes)), **summarize(args.out, set(episodes))}
+    summary = {
+        "seed": args.seed,
+        "exit_codes": sorted({code for code, _ in runs.values()}),
+        "tuft_servers": {episode: used for episode, (_, used) in runs.items()},
+        "quarantined_tuft_servers": servers.quarantined,
+        **summarize(args.out, set(episodes)),
+    }
     (args.out / "summary.json").write_text(json.dumps(summary, indent=1))
-    print("RESULT " + json.dumps({k: v for k, v in summary.items() if k != "per_setting"}), flush=True)  # noqa: T201
+    brief = {k: v for k, v in summary.items() if k not in ("per_setting", "tuft_servers")}
+    print("RESULT " + json.dumps(brief), flush=True)  # noqa: T201
 
 
 if __name__ == "__main__":

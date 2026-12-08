@@ -12,6 +12,7 @@ Phases: each server alone with one client, then 6 agents and 6 TuFT workers toge
 evaluate.py's default), then a 12-request burst on vLLM for headroom.
 """
 
+import argparse
 import json
 import os
 import random
@@ -26,7 +27,7 @@ import numpy as np
 import tinker
 from tinker import types
 
-VLLM = os.environ["VLLM_URL"]
+VLLM = os.environ.get("VLLM_URL", "")
 FENCE = re.compile(r"```mswea_bash_command\n")
 TRAJ = Path(os.environ.get("PB_TRAJECTORIES", "/tmp/pb-trajectories"))
 MAX_COMPLETION = 16384
@@ -169,7 +170,92 @@ def tuft_worker(name: str, rl_steps: int, seed: int) -> dict:
     return {k: round(v, 1) for k, v in times.items()}
 
 
+def sft_long_worker(steps: int, seed: int) -> dict:
+    """The memory worst case of an agent's own SFT: `steps` cross-entropy updates of 16 sequences of 4,000 tokens
+    (the servers' max_model_len is 4,096), so one micro-batch of 16 is as long as TuFT allows."""
+    rng = np.random.default_rng(seed)
+    service = tinker.ServiceClient(base_url=os.environ["TUFT_URL"], api_key=os.environ["TUFT_KEY"])
+    training = service.create_lora_training_client(base_model="Qwen/Qwen3-0.6B", rank=32)
+    times = []
+    for _ in range(steps):
+        datums = []
+        for _ in range(16):
+            tokens = rng.integers(1000, 30000, size=4001).tolist()
+            datums.append(
+                types.Datum(
+                    model_input=types.ModelInput.from_ints(tokens[:-1]),
+                    loss_fn_inputs={
+                        "target_tokens": types.TensorData.from_numpy(np.asarray(tokens[1:], dtype=np.int64)),
+                        "weights": types.TensorData.from_numpy(np.ones(4000, dtype=np.float32)),
+                    },
+                )
+            )
+        t = time.monotonic()
+        training.forward_backward(datums, loss_fn="cross_entropy").result()
+        training.optim_step(types.AdamParams(learning_rate=1e-5)).result()
+        times.append(time.monotonic() - t)
+    return {"sft_long_update_s_median": round(statistics.median(times), 1), "sft_long_steps": steps}
+
+
+def idle_clients(count: int) -> float:
+    """Training clients that are created and then left alone, as a 2-hour eval leaves them: an agent may start up to
+    8 training runs, and nothing unloads their adapters before the server stops. Returns the seconds it took."""
+    service = tinker.ServiceClient(base_url=os.environ["TUFT_URL"], api_key=os.environ["TUFT_KEY"])
+    t = time.monotonic()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(
+            pool.map(
+                lambda _: service.create_lora_training_client(base_model="Qwen/Qwen3-0.6B", rank=32), range(count)
+            )
+        )
+    return time.monotonic() - t
+
+
+def tuft_load(workers: int, rl_steps: int, label: str, idle: int = 0, sft_long: int = 0) -> None:
+    """TuFT alone: `workers` episodes' training at once, each `rl_steps` starter-shaped steps then a scoring pass;
+    optionally after `idle` abandoned training clients, and beside one worker doing `sft_long` long SFT updates."""
+    if idle:
+        emit(phase=f"{label}_idle_clients", clients=idle, seconds=round(idle_clients(idle), 1))
+    t = time.monotonic()
+    with ThreadPoolExecutor(max_workers=workers + 1) as pool:
+        long = pool.submit(sft_long_worker, sft_long, 7) if sft_long else None
+        rows = list(pool.map(lambda i: tuft_worker(f"{label}-w{i}", rl_steps, 200 + i), range(workers)))
+        if long is not None:
+            try:
+                emit(phase=f"{label}_sft_long", ok=True, **long.result())
+            except Exception as error:  # an out-of-memory on the server fails only that request
+                emit(phase=f"{label}_sft_long", ok=False, error=str(error)[-300:])
+    wall = time.monotonic() - t
+    for i, row in enumerate(rows):
+        emit(phase=f"{label}_worker", worker=i, **row)
+
+    def stat(key: str) -> dict:
+        values = [row[key] for row in rows]
+        return {f"{key}_median": round(statistics.median(values), 1), f"{key}_max": round(max(values), 1)}
+
+    emit(
+        phase=f"{label}_summary",
+        workers=workers,
+        rl_steps=rl_steps,
+        wall_s=round(wall, 1),
+        **stat("rl_update_s_median"),
+        **stat("rl_sample_s_median"),
+        **stat("score_300_s"),
+    )
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tuft-only", action="store_true", help="only the TuFT load phase, no vLLM")
+    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--rl-steps", type=int, default=3)
+    parser.add_argument("--label", default="tuft")
+    parser.add_argument("--idle-clients", type=int, default=0, help="abandoned training clients created first")
+    parser.add_argument("--sft-long", type=int, default=0, help="long-SFT updates by one extra worker")
+    args = parser.parse_args()
+    if args.tuft_only:
+        tuft_load(args.workers, args.rl_steps, args.label, args.idle_clients, args.sft_long)
+        return
     contexts = prefixes()
     rng = random.Random(0)
     emit(phase="setup", agent_contexts=len(contexts))

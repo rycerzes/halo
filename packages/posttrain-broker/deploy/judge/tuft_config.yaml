@@ -1,0 +1,23 @@
+# One eval TuFT server (eval_node.sh fills the @...@ fields): the student model on its own GPU. Same settings as the
+# Azure servers the baseline ran on (deploy/azure/tuft_bench_config.yaml).
+checkpoint_dir: "@CKPT@"
+model_owner: posttrain-broker
+
+supported_models:
+  - model_name: "@MODEL@"
+    model_path: "@MODEL@"
+    max_model_len: 4096
+    tensor_parallel_size: 1
+    colocate: true
+    sampling_memory_fraction: 0.4
+    max_lora_rank: 32
+    max_loras: 8
+
+persistence:
+  mode: DISABLE
+
+telemetry:
+  enabled: false
+
+authorized_users:
+  "@KEY@": posttrain-broker
