@@ -75,6 +75,7 @@ image = (
             "PB_SMOKE_LOAD_ONLY": os.environ.get("PB_SMOKE_LOAD_ONLY", "0"),
             "PB_SMOKE_DEADLINE": str(DEADLINE),
             "PB_SMOKE_BRANCH": os.environ.get("PB_SMOKE_BRANCH", ""),
+            "PB_SMOKE_BRANCH_EVERY": os.environ.get("PB_SMOKE_BRANCH_EVERY", ""),
             "PB_SMOKE_TUFT_GPUS": os.environ.get("PB_SMOKE_TUFT_GPUS", "1"),
             "PB_SMOKE_MAX_PER_TUFT": os.environ.get("PB_SMOKE_MAX_PER_TUFT", "4"),
             "PB_SMOKE_SEED": os.environ.get("PB_SMOKE_SEED", "0"),

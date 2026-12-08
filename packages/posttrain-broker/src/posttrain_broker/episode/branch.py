@@ -3,7 +3,8 @@
 `run.py --branch-teacher name=model@provider{extra body}` (repeatable) runs the episode as usual and branches at up
 to `MAX_POINTS` states:
 
-- `failure`: right after each of the agent's first `MAX_FAILURES` failed commands, before the agent sees the failure;
+- `failure`: right after the agent's failed commands, before the agent sees the failure, up to `MAX_FAILURES`, and
+  only `FAILURE_GAP` or more turns after the last failure branched (consecutive failures are near-identical states);
 - `before_failure`: the state just before the agent's first failed command (the decision that failed);
 - `late`: once, the first state past `LATE_FRACTION` of the clock where the agent has created a training run but
   submitted nothing (the budget and submit decisions SFT arm A got wrong).
@@ -37,8 +38,9 @@ from posttrain_broker.episode.rows import failed
 
 OUTPUT_CHARS = 4000
 ROLL_STEPS = 3
-MAX_FAILURES = 3
-MAX_POINTS = 5
+MAX_FAILURES = 6
+MAX_POINTS = 8
+FAILURE_GAP = 2
 LATE_FRACTION = 0.7
 MILESTONES = ("optim_steps", "dev_evals")
 
@@ -82,6 +84,7 @@ class Brancher:
         self.points = 0
         self.failures = 0
         self.late_done = False
+        self.last_failure_turn: int | None = None
         self._snapshots = 0
 
     # -- episode state ---------------------------------------------------------------------------------------------
@@ -246,8 +249,12 @@ class BranchingAgent(DefaultAgent):
             self._before = (b.snapshot(), list(self.messages[:-1]), turn)
         observations = super().execute_actions(message)
         turn = sum(1 for m in self.messages if m.get("role") == "assistant")
-        if observations and failed(observations[-1]) and b.failures < MAX_FAILURES and b.points < MAX_POINTS:
+        spaced = b.last_failure_turn is None or turn - b.last_failure_turn >= FAILURE_GAP
+        if observations and failed(observations[-1]) and not spaced:
+            pass  # too close to the last failure branched: a near-identical state
+        elif observations and failed(observations[-1]) and b.failures < MAX_FAILURES and b.points < MAX_POINTS:
             b.failures += 1
+            b.last_failure_turn = turn
             if b.failures == 1 and self._before is not None:
                 snap, messages, before_turn = self._before
                 self._pause(b.branch("before_failure", before_turn, messages, self._observe, at=snap))

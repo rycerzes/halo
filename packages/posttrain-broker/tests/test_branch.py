@@ -131,6 +131,7 @@ class _Recorder(Brancher):
 
     def __init__(self, late_after=None):
         self.points, self.failures, self.late_done, self.calls = 0, 0, False, []
+        self.last_failure_turn = None
         self.late_after = late_after
         self.steps = 0
 
@@ -159,10 +160,16 @@ def test_agent_branches_before_and_at_the_first_failures_only(tmp_path, monkeypa
     assert agent.run(task="TASK")["exit_status"] == "Submitted"
     assert recorder.calls == [
         ("before_failure", 1, "user", "snap"),  # the state where the agent chose fail-a
-        ("failure", 2, "user", None),  # after fail-a's observation
-        ("failure", 3, "user", None),
-        ("failure", 5, "user", None),  # fail-c; fail-d is past MAX_FAILURES
+        ("failure", 2, "user", None),  # after fail-a's observation; fail-b (turn 3) is too close
+        ("failure", 5, "user", None),  # fail-c; fail-d (turn 6) is too close
     ]
+
+
+def test_branch_teachers_every():
+    specs = ["kimi=k@nebius", "ultra=u@baseten"]
+    assert run.branch_teachers(specs, ["kimi=5"], 10) == specs
+    assert run.branch_teachers(specs, ["kimi=5"], 11) == ["ultra=u@baseten"]
+    assert run.branch_teachers(specs, None, 11) == specs and run.branch_teachers(None, None, 1) == []
 
 
 def test_agent_branches_once_at_the_late_point(tmp_path, monkeypatch):

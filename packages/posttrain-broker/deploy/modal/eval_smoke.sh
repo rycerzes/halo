@@ -64,6 +64,7 @@ BRANCH=()  # PB_SMOKE_BRANCH: --branch-teacher specs separated by | (data collec
 if [ -n "${PB_SMOKE_BRANCH:-}" ]; then
   IFS='|' read -r -a specs <<< "$PB_SMOKE_BRANCH"
   for spec in "${specs[@]}"; do BRANCH+=(--branch-teacher "$spec"); done
+  for every in ${PB_SMOKE_BRANCH_EVERY:-}; do BRANCH+=(--branch-teacher-every "$every"); done
   echo "branching with ${#specs[@]} teachers; keys present: $(for k in NEBIUS_API_KEY BASETEN_API_KEY; do [ -n "${!k:-}" ] && printf '%s ' $k; done)"
 fi
 EPISODES=${PB_SMOKE_EPISODES:-2} CONCURRENCY=${PB_SMOKE_CONCURRENCY:-4} MBS=${PB_SMOKE_MBS:-}

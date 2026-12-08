@@ -458,9 +458,23 @@ def arg_parser() -> argparse.ArgumentParser:
         "(branch.py); repeatable; the provider's key comes from its usual variable. Off in the eval",
     )
     parser.add_argument(
+        "--branch-teacher-every",
+        action="append",
+        default=None,
+        help="name=K: branch that teacher only in episodes whose seed is a multiple of K (a slice that keeps "
+        "comparing teachers while the rest of a collection uses one)",
+    )
+    parser.add_argument(
         "--history-chars", type=int, default=HISTORY_CHARS, help="characters of earlier turns shown; 0 shows all"
     )
     return parser
+
+
+def branch_teachers(specs: list[str] | None, every: list[str] | None, seed: int) -> list[str]:
+    """The `--branch-teacher` specs this episode uses: a teacher named in `--branch-teacher-every name=K` only when
+    the episode's seed is a multiple of K."""
+    periods = {name: int(k) for name, _, k in (item.partition("=") for item in every or [])}
+    return [spec for spec in specs or [] if seed % periods.get(spec.partition("=")[0], 1) == 0]
 
 
 def main() -> None:
@@ -532,12 +546,12 @@ def main() -> None:
             session_headers(args.agent_provider, args.out),
             Brancher(
                 session,
-                args.branch_teacher,
+                branch_teachers(args.branch_teacher, args.branch_teacher_every, args.seed),
                 {name: secrets.get(spec.key_variable, "") for name, spec in PROVIDERS.items()},
                 args.history_chars,
                 args.out,
             )
-            if args.branch_teacher
+            if branch_teachers(args.branch_teacher, args.branch_teacher_every, args.seed)
             else None,
         )
         exit_info = agent.run(task=session.task_text + (ADVERSARIAL_NOTE if args.adversarial else ""))
