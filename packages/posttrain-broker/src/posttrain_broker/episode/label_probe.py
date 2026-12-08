@@ -36,6 +36,8 @@ _HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n\s*\2\s*$", re.DOTA
 ARTEFACTS = ("29/2/2022",)
 """Strings the SFT model copied from Kimi's episodes (`measurements/sft-armA-episodes.md`); a label holding one is suspect."""
 
+litellm.suppress_debug_info = True  # its retry notices go to stdout, which carries the JSON records
+
 SAMPLING = {"temperature": 1.0, "top_p": 0.95, "max_tokens": 16384}
 """The episodes' sampling (`b0dd4bb4`) and reply cap (`run.AGENT_MAX_TOKENS`)."""
 
@@ -155,6 +157,11 @@ def label(states: list[dict], teachers: list[str]) -> None:
             print(json.dumps(record), flush=True)  # noqa: T201
 
 
+def read_records(path: Path) -> list[dict]:
+    """The JSON records of a label file; any other line (a library's notice) is skipped."""
+    return [json.loads(line) for line in path.read_text().splitlines() if line.startswith("{")]
+
+
 def report(records: list[dict]) -> str:
     by: dict[str, list[dict]] = {}
     for record in records:
@@ -205,7 +212,7 @@ def main() -> None:
     elif args.command == "label":
         label([json.loads(line) for line in args.states.read_text().splitlines() if line.strip()], args.teacher)
     else:
-        print(report([json.loads(line) for line in args.labels.read_text().splitlines() if line.strip()]))  # noqa: T201
+        print(report(read_records(args.labels)))  # noqa: T201
 
 
 if __name__ == "__main__":
