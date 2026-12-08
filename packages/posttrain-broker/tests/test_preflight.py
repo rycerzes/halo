@@ -43,6 +43,35 @@ def test_vllm_check_wants_the_served_name_of_the_agent_model():
         preflight.vllm("http://vllm/v1", "openai/other", client)
 
 
+def test_vllm_check_wants_a_key_the_server_accepts():
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "lightning"}]})
+        if request.url.path == "/v1/chat/completions":
+            ok = request.headers.get("Authorization") == "Bearer right"
+            return httpx.Response(200 if ok else 401, json={})
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(answer))
+    with pytest.raises(preflight.PreflightError, match="AGENT_API_KEY is not set"):
+        preflight.vllm("http://vllm/v1", "openai/lightning", client, "")
+    with pytest.raises(preflight.PreflightError, match="refused a completion"):
+        preflight.vllm("http://vllm/v1", "openai/lightning", client, "wrong")
+    assert "answers with the agent's key" in preflight.vllm("http://vllm/v1", "openai/lightning", client, "right")
+
+
+def test_evaluate_checks_the_agent_key_unless_a_provider_brings_its_own(monkeypatch):
+    client = fake_client({"/v1/models": httpx.Response(200, json={"data": [{"id": "lightning"}]})})
+    passthrough = ["--agent-model", "openai/lightning", "--agent-api-base", "http://vllm/v1"]
+    monkeypatch.delenv("AGENT_API_KEY", raising=False)
+    (vllm_check,) = [c for c in evaluate.preflight_checks(passthrough, [], client) if c.step == "vllm"]
+    with pytest.raises(preflight.PreflightError, match="AGENT_API_KEY is not set"):
+        vllm_check.run()
+    with_provider = passthrough + ["--agent-provider", "nebius"]
+    (vllm_check,) = [c for c in evaluate.preflight_checks(with_provider, [], client) if c.step == "vllm"]
+    assert vllm_check.run() == "http://vllm/v1 serves lightning"
+
+
 def test_vllm_tuft_and_hub_checks_fail_when_the_server_does_not_answer():
     client = fake_client({})
     with pytest.raises(preflight.PreflightError, match="vLLM at http://vllm/v1 does not answer"):

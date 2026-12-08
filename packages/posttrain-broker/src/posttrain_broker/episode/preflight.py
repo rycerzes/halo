@@ -4,7 +4,8 @@
         [--agent-model openai/<served name> --agent-api-base URL] [--tuft-url URL ...] [--skip vllm tuft]
 
 In order: GPUs visible; a bwrap jail can mount its own /proc (mounting a clean one if the container needs it); the
-sandbox checks of check_sandbox.py; the policy's vLLM server serves the expected model; each TuFT server answers;
+sandbox checks of check_sandbox.py; the policy's vLLM server serves the expected model and answers a completion with
+the key the agent will send (AGENT_API_KEY); each TuFT server answers;
 public Hugging Face downloads work. One line per check. `evaluate.py` runs the same checks first.
 """
 
@@ -73,16 +74,36 @@ def served_name(agent_model: str) -> str:
     return agent_model.split("/", 1)[1] if agent_model.startswith("openai/") else agent_model
 
 
-def vllm(api_base: str, agent_model: str, client: httpx.Client) -> str:
+def vllm(api_base: str, agent_model: str, client: httpx.Client, api_key: str | None = None) -> str:
+    """The model is served; with `api_key` given (the agent's AGENT_API_KEY, "" when unset), one completion with it
+    is answered too. The agent's litellm sends no request at all without a key, even to a vLLM that needs none, so
+    every episode would fail at its first turn."""
+    base = api_base.rstrip("/")
     try:
-        response = client.get(f"{api_base.rstrip('/')}/models", timeout=30)
+        response = client.get(f"{base}/models", timeout=30)
         response.raise_for_status()
     except httpx.HTTPError as error:
         raise PreflightError(f"vLLM at {api_base} does not answer: {error}") from error
     served = [model["id"] for model in response.json().get("data", [])]
     if served_name(agent_model) not in served:
         raise PreflightError(f"vLLM at {api_base} serves {served}, not {served_name(agent_model)!r}")
-    return f"{api_base} serves {served_name(agent_model)}"
+    if api_key is None:
+        return f"{api_base} serves {served_name(agent_model)}"
+    if not api_key:
+        raise PreflightError(
+            "AGENT_API_KEY is not set: the agent's litellm refuses to call the policy without a key. For a vLLM started"
+            " without --api-key any value works (eval_node.sh sets one); otherwise pass the server's key"
+        )
+    try:
+        client.post(
+            f"{base}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={"model": served_name(agent_model), "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 1},
+            timeout=120,
+        ).raise_for_status()
+    except httpx.HTTPError as error:
+        raise PreflightError(f"vLLM at {api_base} refused a completion with AGENT_API_KEY: {error}") from error
+    return f"{api_base} serves {served_name(agent_model)} and answers with the agent's key"
 
 
 def tuft(url: str, client: httpx.Client) -> str:
@@ -107,6 +128,7 @@ def build_checks(
     agent_model: str | None,
     agent_api_base: str | None,
     tuft_urls: list[str],
+    agent_api_key: str | None = None,
     base_model: str,
     skip: set[str],
     client: httpx.Client,
@@ -116,7 +138,7 @@ def build_checks(
     if sandbox_python is not None:
         checks.append(Check("sandbox", "sandbox checks", lambda: sandbox(sandbox_python)))
     if agent_model and agent_api_base:
-        checks.append(Check("vllm", "policy served", lambda: vllm(agent_api_base, agent_model, client)))
+        checks.append(Check("vllm", "policy served", lambda: vllm(agent_api_base, agent_model, client, agent_api_key)))
     for index, url in enumerate(tuft_urls):
         checks.append(Check("tuft", f"TuFT {index}", lambda url=url: tuft(url, client)))
     checks.append(Check("hub", "Hugging Face downloads", lambda: hub(base_model, client)))

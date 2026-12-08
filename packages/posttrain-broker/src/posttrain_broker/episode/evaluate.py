@@ -16,6 +16,7 @@ arguments; on a failure the RESULT line names it and the exit code is 2.
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -167,11 +168,13 @@ def summarize(root: Path, planned: set[str]) -> dict:
 
 def preflight_checks(passthrough: list[str], tuft_urls: list[str], client: httpx.Client) -> list[preflight.Check]:
     """The preflight for the episodes `passthrough` describes, with every TuFT server: no vLLM check for a scripted
-    agent, and no jail checks in local mode, which runs no sandbox."""
+    agent, and no jail checks in local mode, which runs no sandbox. Without --agent-provider the vLLM check also sends
+    one completion with AGENT_API_KEY, the key the episodes will use."""
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--sandbox-python", type=Path, default=None)
     parser.add_argument("--agent-model", default=None)
     parser.add_argument("--agent-api-base", default=None)
+    parser.add_argument("--agent-provider", default=None)
     parser.add_argument("--base-model", default="Qwen/Qwen3-0.6B")
     parser.add_argument("--local", action="store_true")
     episode, _ = parser.parse_known_args(passthrough)
@@ -183,6 +186,7 @@ def preflight_checks(passthrough: list[str], tuft_urls: list[str], client: httpx
         agent_model=episode.agent_model,
         agent_api_base=episode.agent_api_base,
         tuft_urls=tuft_urls,
+        agent_api_key=None if episode.agent_provider else os.environ.get("AGENT_API_KEY", "").strip(),
         base_model=episode.base_model,
         skip=skip,
         client=client,

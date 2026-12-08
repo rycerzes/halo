@@ -108,4 +108,9 @@ until curl -sf "${policy_url%/}/models" >/dev/null; do
 done
 
 cd /tmp
-TUFT_API_KEY=$key HF_HOME="$WORK/hf" MSWEA_SILENT_STARTUP=1 "$WORK/broker/bin/${evaluate[0]}" -W ignore "${evaluate[@]:1}"
+# The agent's litellm sends no request without a key, even to a vLLM that checks none. Unless the caller passes the
+# server's key in AGENT_API_KEY, give it a random one: the episode blanks every key's value from its outputs, so a
+# common word such as EMPTY would be blanked from trajectories too.
+agent_key=${AGENT_API_KEY:-"local-$(python3 -c 'import secrets; print(secrets.token_hex(16))')"}
+AGENT_API_KEY=$agent_key TUFT_API_KEY=$key HF_HOME="$WORK/hf" MSWEA_SILENT_STARTUP=1 \
+  "$WORK/broker/bin/${evaluate[0]}" -W ignore "${evaluate[@]:1}"
