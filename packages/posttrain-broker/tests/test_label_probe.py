@@ -1,6 +1,14 @@
 import json
 
-from posttrain_broker.episode.label_probe import check, parse_teacher, pick_states, python_blocks, report
+from posttrain_broker.episode.label_probe import (
+    check,
+    content_span,
+    mean_nll,
+    parse_teacher,
+    pick_states,
+    python_blocks,
+    report,
+)
 
 GOOD = "THOUGHT: write it.\n\n```mswea_bash_command\ncat <<'EOF' > train.py\nprint('hi')\nEOF\n```"
 BAD_PY = "x\n\n```mswea_bash_command\ncat <<'EOF' > train.py\ndef f(:\n    pass\nEOF\n```"
@@ -44,3 +52,13 @@ def test_pick_states_follows_first_failure(tmp_path):
     states = pick_states([ep], 1, 30)
     assert [s["turn"] for s in states] == [2]
     assert "| student |" not in report([{"teacher": "x", "check": check(GOOD)}])
+
+
+def test_content_span_and_mean_nll():
+    text = "<|im_start|>assistant\n<think></think>run ls<|im_end|>"
+    span = content_span(text, "run ls")
+    assert text[span[0] : span[1]] == "run ls"
+    offsets = [(0, 10), (span[0], span[0] + 3), (span[0] + 3, span[1]), (span[1], len(text))]
+    ids = [1, 2, 3, 4]
+    logprobs = [None, {"2": {"logprob": -1.0}}, {"3": {"logprob": -3.0}}, {"4": {"logprob": -9.0}}]
+    assert mean_nll(logprobs, ids, offsets, span) == (2.0, 2)

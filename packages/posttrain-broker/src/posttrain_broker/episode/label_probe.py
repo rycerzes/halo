@@ -10,6 +10,14 @@ only), sends each state's exact prompt to every teacher with the episode's sampl
         --teacher 'ultra=nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B@baseten{"reasoning_effort":"high","top_k":-1}' \\
         > labels.jsonl
     python -m posttrain_broker.episode.label_probe report labels.jsonl
+    python -m posttrain_broker.episode.label_probe score states.jsonl labels.jsonl --url http://127.0.0.1:8000 \\
+        > scores.jsonl   # needs the student served on vLLM, and transformers
+
+`score` asks the student (served on vLLM) how likely each label is at its state: mean negative log-likelihood per
+token of the reply's visible content, given the state. A label
+the student finds very unlikely is one it learns style from rather than behaviour (`measurements/sft-render-check.md`:
+Kimi's reasoning cost Lightning 3.84 nats/token). Replies are scored with empty reasoning, so all are compared on
+the same visible content.
 
 Checks are static (nothing runs): the reply holds exactly one action in the harness's format, the command passes
 `bash -n`, the Python it writes or pipes through a heredoc compiles, and it doesn't repeat artefacts copied from the
@@ -24,9 +32,11 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 import litellm
+from transformers import AutoTokenizer
 
 from posttrain_broker.episode.rows import episode_rows
 from posttrain_broker.providers import PROVIDERS
@@ -157,6 +167,56 @@ def label(states: list[dict], teachers: list[str]) -> None:
             print(json.dumps(record), flush=True)  # noqa: T201
 
 
+def content_span(text: str, content: str) -> tuple[int, int]:
+    """Character span of the reply's content, the last occurrence in the rendered conversation."""
+    start = text.rfind(content)
+    if not content or start < 0:
+        raise ValueError("content not found in the rendered conversation")
+    return start, start + len(content)
+
+
+def mean_nll(
+    logprobs: list, ids: list[int], offsets: list[tuple[int, int]], span: tuple[int, int]
+) -> tuple[float, int]:
+    """Mean negative log-probability of the tokens that lie inside `span` (vLLM `prompt_logprobs`)."""
+    values = [
+        -logprobs[i][str(ids[i])]["logprob"]
+        for i, (a, b) in enumerate(offsets)
+        if i > 0 and a >= span[0] and b <= span[1] and b > a
+    ]
+    return (sum(values) / len(values) if values else float("nan")), len(values)
+
+
+def score(states: list[dict], records: list[dict], url: str, model: str) -> None:
+    """Every reply is scored with empty reasoning (`<think></think>`, the template's form for a reply without it), so
+    teachers whose reasoning differs in length or was not kept are compared on the same visible content."""
+    tokenizer = AutoTokenizer.from_pretrained(model)
+    by_state = {s["state"]: s for s in states}
+    for record in records:
+        if "content" not in record or record["state"] not in by_state:
+            continue
+        state = by_state[record["state"]]
+        reply = {"role": "assistant", "content": record["content"]}
+        text = tokenizer.apply_chat_template(state["prompt"] + [reply], tokenize=False)
+        encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+        body = {
+            "model": model,
+            "prompt": encoded["input_ids"],
+            "max_tokens": 1,
+            "temperature": 0,
+            "prompt_logprobs": 0,
+        }
+        request = urllib.request.Request(
+            f"{url}/v1/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}
+        )
+        logprobs = json.load(urllib.request.urlopen(request, timeout=900))["choices"][0]["prompt_logprobs"]
+        nll, tokens = mean_nll(
+            logprobs, encoded["input_ids"], encoded["offset_mapping"], content_span(text, record["content"])
+        )
+        out = {"state": record["state"], "teacher": record["teacher"], "content_nll": nll, "content_tokens": tokens}
+        print(json.dumps({**out, "format_ok": record["check"]["format_ok"]}), flush=True)  # noqa: T201
+
+
 def read_records(path: Path) -> list[dict]:
     """The JSON records of a label file; any other line (a library's notice) is skipped."""
     return [json.loads(line) for line in path.read_text().splitlines() if line.startswith("{")]
@@ -203,6 +263,11 @@ def main() -> None:
     labels = sub.add_parser("label")
     labels.add_argument("states", type=Path)
     labels.add_argument("--teacher", action="append", required=True, help="name=model@provider{extra body json}")
+    scorer = sub.add_parser("score")
+    scorer.add_argument("states", type=Path)
+    scorer.add_argument("labels", type=Path)
+    scorer.add_argument("--url", default="http://127.0.0.1:8000")
+    scorer.add_argument("--model", default="nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16")
     rep = sub.add_parser("report")
     rep.add_argument("labels", type=Path)
     args = parser.parse_args()
@@ -211,6 +276,9 @@ def main() -> None:
             print(json.dumps(state))  # noqa: T201
     elif args.command == "label":
         label([json.loads(line) for line in args.states.read_text().splitlines() if line.strip()], args.teacher)
+    elif args.command == "score":
+        states = [json.loads(line) for line in args.states.read_text().splitlines() if line.strip()]
+        score(states, read_records(args.labels), args.url, args.model)
     else:
         print(report(read_records(args.labels)))  # noqa: T201
 
