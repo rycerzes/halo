@@ -70,7 +70,7 @@ output_dir: checkpoints/nemotron-3.5-lightning-ep1-lora-posttrain-agent
 # --- Logging ---
 logging_steps: 1
 logging_first_step: true
-report_to: none                       # metrics go to trackio from the run's log (outside the training environment)
+# report_to stays at its default (none): metrics go to trackio from the run's log, outside the training environment
 remove_unused_columns: false
 dataloader_num_workers: 2
 
