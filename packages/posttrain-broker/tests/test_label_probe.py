@@ -62,3 +62,12 @@ def test_content_span_and_mean_nll():
     ids = [1, 2, 3, 4]
     logprobs = [None, {"2": {"logprob": -1.0}}, {"3": {"logprob": -3.0}}, {"4": {"logprob": -9.0}}]
     assert mean_nll(logprobs, ids, offsets, span) == (2.0, 2)
+
+
+def test_content_span_finds_content_the_template_trimmed():
+    from posttrain_broker.episode.label_probe import content_span
+
+    text = "<|im_start|>assistant\n<think></think>```mswea_bash_command\nls\n```<|im_end|>"
+    content = "\n```mswea_bash_command\nls\n```\n"
+    start, end = content_span(text, content)
+    assert text[start:end] == content.strip()

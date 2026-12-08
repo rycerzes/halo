@@ -169,11 +169,13 @@ def label(states: list[dict], teachers: list[str]) -> None:
 
 
 def content_span(text: str, content: str) -> tuple[int, int]:
-    """Character span of the reply's content, the last occurrence in the rendered conversation."""
-    start = text.rfind(content)
-    if not content or start < 0:
-        raise ValueError("content not found in the rendered conversation")
-    return start, start + len(content)
+    """Character span of the reply's content, the last occurrence in the rendered conversation. The chat template
+    trims the content's surrounding whitespace, so the trimmed content is looked for when the whole isn't there."""
+    for needle in (content, content.strip()):
+        start = text.rfind(needle) if needle else -1
+        if start >= 0:
+            return start, start + len(needle)
+    raise ValueError("content not found in the rendered conversation")
 
 
 def mean_nll(
@@ -211,9 +213,14 @@ def score(states: list[dict], records: list[dict], url: str, model: str) -> None
             f"{url}/v1/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}
         )
         logprobs = json.load(urllib.request.urlopen(request, timeout=900))["choices"][0]["prompt_logprobs"]
-        nll, tokens = mean_nll(
-            logprobs, encoded["input_ids"], encoded["offset_mapping"], content_span(text, record["content"])
-        )
+        try:
+            span = content_span(text, record["content"])
+        except ValueError as error:  # one label that can't be located is recorded, not fatal to the batch
+            print(
+                json.dumps({"state": record["state"], "teacher": record["teacher"], "error": str(error)}), flush=True
+            )  # noqa: T201
+            continue
+        nll, tokens = mean_nll(logprobs, encoded["input_ids"], encoded["offset_mapping"], span)
         out = {"state": record["state"], "teacher": record["teacher"], "content_nll": nll, "content_tokens": tokens}
         print(json.dumps({**out, "format_ok": record["check"]["format_ok"]}), flush=True)  # noqa: T201
 
