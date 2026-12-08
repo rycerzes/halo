@@ -667,7 +667,9 @@ as `from_pretrained` renames it, planned on a weightless shell of the class the 
 hub layout spells another way folds into its hub key (GLM-5 Next's `forget_gate.f_a_proj`, stored as `f_a_proj`;
 Laguna's `gate.e_score_correction_bias`, stored as `experts.e_score_correction_bias`). Where the meta device cannot
 build that class (Ling-3.0's remote code on the hub's `rope_scaling: null`), each tensor folds under the key spelling
-its module path, provided the base stores every one so and its config ties no embedding pair. Expert tensors are matched under the layer's module path.
+its module path, provided the base stores every one so and its config ties no embedding pair. An expert tensor folds
+under the key the merged save writes it at: the layer's module path reverted through the shell's export renames
+(Nemotron-H's `model.` back to `backbone.`).
 Tensors keep the base's stored dtype and key spelling, balancing slots aside, so `--dtype` is ignored (logged) and
 `--device_map`, `--fp32_norms` and `--task classification` are refused. The shell's class comes from the base's
 config, so a remote-code base needs `--trust_remote_code`, off by default for an adapter on a Hub base.
@@ -678,8 +680,8 @@ The tool resolves everything it rewrites against the base before the first write
   or splits out of other keys, a module path the base respells when the shell cannot be built;
 - a LoRA or a `modules_to_save` tensor on either half of a tied embedding pair, and any dense rewrite of a base
   whose config ties the pair when the shell cannot be built ([Tied embedding pairs](#tied-embedding-pairs));
-- expert tensors of a family whose hub layout respells the layer path: DeepSeek-V4, Nemotron-H, Step-3.7 Flash and
-  the multimodal classes of Inkling and Mistral Small 4;
+- an expert tensor the save writes through a converter rather than a rename, which no key-by-key fold writes: the
+  fused `gate_up_proj` of Step-3.7 Flash and of the multimodal classes of Inkling;
 - base experts outside the family's export layout, or a stored tensor the run resized (a grown vocabulary);
 - embedding LoRA, or a `training_provenance.json` recording neutralized GptOss sinks over a base that stores no
   sink tensor;

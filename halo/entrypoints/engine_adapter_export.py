@@ -91,7 +91,7 @@ def _remedy(rollout_backend: str, base, adapter: _SavedAdapter, engine_reasons: 
     merged = _MERGE_REMEDY
     if adapter.shape is not None:
         merged += (
-            " where its streaming merge finds each expert layer stored under its module path as floats, and "
+            " where the base stores each expert tensor under the key the merged save writes, as floats, and "
             "merge_expert_lora_on_save: true folds it at the run's save where it does not; nothing folds a delta into "
             "the packed banks frozen_quantized_experts trains over"
         )

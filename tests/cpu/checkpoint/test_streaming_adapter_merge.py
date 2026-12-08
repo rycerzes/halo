@@ -72,8 +72,8 @@ _EXPERT_FAMILIES = ("gpt_oss", "qwen3_moe", "qwen3_5_moe_text", "laguna", "coher
 _PROJECTIONS = {"all": None, "down only": frozenset({"down"}), "gate only": frozenset({"gate"})}
 # The tiny families whose hub layout respells an expert layer's module path, which the merge writes back by key.
 _HUB_RESPELLED_EXPERT_FAMILIES = ("deepseek_v4", "mistral3", "nemotron_h", "nemotron_h_omni")
-# The tiny families whose save writes a fused expert tensor as several hub keys.
-_HUB_SPLIT_EXPERT_FAMILIES = ("inkling_mm_model", "step3p7")
+# The tiny families whose save writes a fused expert tensor through a converter rather than a rename.
+_HUB_CONVERTED_EXPERT_FAMILIES = ("inkling_mm_model", "step3p7")
 
 
 def _assert_same_checkpoint(streamed: Path, reference: Path, *, changed: set[str] | None = None) -> None:
@@ -398,10 +398,10 @@ def test_a_mixed_adapter_over_a_respelled_hub_layout_equals_the_merge_on_save(tm
     _assert_same_checkpoint(streamed, reference, changed=moved)
 
 
-@pytest.mark.parametrize("family", _HUB_SPLIT_EXPERT_FAMILIES)
+@pytest.mark.parametrize("family", _HUB_CONVERTED_EXPERT_FAMILIES)
 def test_an_expert_adapter_the_stream_cannot_fold_is_sent_to_the_merge_on_save(tmp_path, family):
-    """The family's save splits a fused expert tensor into several hub keys, and the in-memory merge would drop expert
-    deltas."""
+    """The family's save writes a fused expert tensor through a converter, which no key-by-key fold reproduces, and
+    the in-memory merge would drop expert deltas."""
     _, adapter, _ = _expert_run(tmp_path, family, None)
     expert_keys = [key for key in load_file(str(adapter / ADAPTER_SAFETENSORS_FILE)) if is_expert_lora_key(key)]
     assert expert_keys, "premise: the adapter holds expert LoRA"

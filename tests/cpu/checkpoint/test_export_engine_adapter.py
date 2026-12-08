@@ -357,7 +357,7 @@ def _saved_mixed_at_another_expert_scaling(tmp_path: Path) -> Path:
         (
             partial(_saved_mixed, family=TINY_MOE_FAMILIES["gpt_oss"]),
             "sglang",
-            f"Serve it merged instead: {_MERGE_REMEDY} where its streaming merge finds each expert layer",
+            f"Serve it merged instead: {_MERGE_REMEDY} where the base stores each expert tensor under the key",
             "--rollout_backend",
         ),
         (
