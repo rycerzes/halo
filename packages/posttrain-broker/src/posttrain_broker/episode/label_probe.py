@@ -216,9 +216,8 @@ def score(states: list[dict], records: list[dict], url: str, model: str) -> None
         try:
             span = content_span(text, record["content"])
         except ValueError as error:  # one label that can't be located is recorded, not fatal to the batch
-            print(
-                json.dumps({"state": record["state"], "teacher": record["teacher"], "error": str(error)}), flush=True
-            )  # noqa: T201
+            missing = {"state": record["state"], "teacher": record["teacher"], "error": str(error)}
+            print(json.dumps(missing), flush=True)  # noqa: T201
             continue
         nll, tokens = mean_nll(logprobs, encoded["input_ids"], encoded["offset_mapping"], span)
         out = {"state": record["state"], "teacher": record["teacher"], "content_nll": nll, "content_tokens": tokens}

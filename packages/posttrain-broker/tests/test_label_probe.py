@@ -1,6 +1,7 @@
 import json
 
 from posttrain_broker.episode.label_probe import (
+    content_span,
     check,
     content_span,
     mean_nll,
@@ -65,8 +66,6 @@ def test_content_span_and_mean_nll():
 
 
 def test_content_span_finds_content_the_template_trimmed():
-    from posttrain_broker.episode.label_probe import content_span
-
     text = "<|im_start|>assistant\n<think></think>```mswea_bash_command\nls\n```<|im_end|>"
     content = "\n```mswea_bash_command\nls\n```\n"
     start, end = content_span(text, content)
