@@ -11,7 +11,13 @@ from dataclasses import dataclass
 from functools import partial
 
 import torch
-from transformers.core_model_loading import PrefixChange, WeightConverter, WeightRenaming, revert_weight_conversion
+from transformers.core_model_loading import (
+    PrefixChange,
+    WeightConverter,
+    WeightRenaming,
+    rename_source_key,
+    revert_weight_conversion,
+)
 
 from halo.model_loading.checkpoint_keys import build_key_plan, is_expert_bank_merge, resolve_model_conversions
 from halo.models.introspection.param_roles import persistent_buffers
@@ -104,6 +110,20 @@ def reversed_export_transforms(conversions: list) -> tuple[list[WeightRenaming],
     for transform in (c.reverse_transform() for c in conversions[::-1]):
         (renamings if isinstance(transform, WeightRenaming) else converters).append(transform)
     return renamings, converters
+
+
+def build_hub_key_respeller(conversions: list) -> Callable[[str], str | None]:
+    """A live tensor name → the hub key a save writes it under, reverting ``conversions`` one key at a time; ``None``
+    where a reverse converter claims the key, whose output only a revert of its whole group writes."""
+    if not conversions:
+        return lambda key: key
+    renamings, converters = reversed_export_transforms(conversions)
+
+    def respell(key: str) -> str | None:
+        renamed, claimed_by = rename_source_key(key, renamings, converters, reverse=True)
+        return None if claimed_by is not None else renamed
+
+    return respell
 
 
 @dataclass(frozen=True)

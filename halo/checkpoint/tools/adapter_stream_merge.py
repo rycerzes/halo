@@ -37,7 +37,7 @@ from halo.checkpoint.format import (
     ROUTER_BALANCING_BIASES_FILE,
     TRAINING_PROVENANCE_FILE,
 )
-from halo.checkpoint.hub_layout import CheckpointNamespace
+from halo.checkpoint.hub_layout import CheckpointNamespace, build_hub_key_respeller
 from halo.checkpoint.reading import (
     StreamingCheckpointReader,
     checkpoint_shard_files,
@@ -119,6 +119,7 @@ class _ExpertLayer:
     spec: MoEFamilySpec
     scaling: float
     halves: dict[str, dict[str, torch.Tensor]]
+    hub_name: Callable[[str], str | None]
     hub_shapes: dict[str, tuple[int, ...]] = field(default_factory=dict)
     pending: set[str] = field(default_factory=set)
     deltas: dict[str, torch.Tensor] | None = None
@@ -128,7 +129,8 @@ class _ExpertLayer:
         self.pending = set(self.hub_shapes)
 
     def hub_deltas(self, *, meta: bool = False) -> dict[str, torch.Tensor]:
-        """The fp32 delta of every hub tensor the layer's adapters touch, in the family's expert layout."""
+        """The fp32 delta of every hub tensor the layer's adapters touch, in the family's expert layout, by the key the
+        base stores it under."""
         banks = {
             attr: (
                 torch.empty(ab["A"].shape[0], ab["A"].shape[1], ab["B"].shape[2], device="meta")
@@ -139,7 +141,10 @@ class _ExpertLayer:
         }
         layout = self.spec.expert_layout
         hub = to_hub_expert_tensors(layout, _with_zero_partners(layout, banks), device="meta" if meta else "cpu")
-        return {f"{self.name}.{self.spec.to_hub_key(key)}": tensor for key, tensor in hub.items()}
+        live = {f"{self.name}.{self.spec.to_hub_key(key)}": tensor for key, tensor in hub.items()}
+        # A name only a revert of its whole group writes keeps its module-tree spelling, which the base stores under no
+        # key of its own, so the plan refuses it by name.
+        return {self.hub_name(name) or name: tensor for name, tensor in live.items()}
 
     def fold(self, base: torch.Tensor, key: str) -> torch.Tensor:
         if self.deltas is None:
@@ -355,9 +360,14 @@ def _base_tensors(base_dir: str) -> dict[str, _StoredTensor]:
 
 
 def _expert_layers(
-    experts: dict[str, dict[str, dict[str, torch.Tensor]]], config: dict, spec: MoEFamilySpec | None, base_dir: str
+    experts: dict[str, dict[str, dict[str, torch.Tensor]]],
+    config: dict,
+    spec: MoEFamilySpec | None,
+    base_dir: str,
+    hub_name: Callable[[str], str | None],
 ) -> dict[str, _ExpertLayer]:
-    """The expert layers by the hub keys they rewrite, under the base's family layout."""
+    """The expert layers by the hub keys they rewrite, under the base's family layout and the key a save writes each
+    under (``hub_name``)."""
     if not experts:
         return {}
     if spec is None:
@@ -367,7 +377,7 @@ def _expert_layers(
             f"{', '.join(sorted(moe_model_types()))}."
         )
     scaling = resolve_expert_lora_spec(config).scaling
-    return {name: _ExpertLayer(name, spec, scaling, attrs) for name, attrs in experts.items()}
+    return {name: _ExpertLayer(name, spec, scaling, attrs, hub_name) for name, attrs in experts.items()}
 
 
 def _release_slot_dtypes(layers: dict[str, _ExpertLayer], base: dict[str, _StoredTensor]) -> dict[str, str]:
@@ -383,11 +393,12 @@ def _release_slot_dtypes(layers: dict[str, _ExpertLayer], base: dict[str, _Store
 
 
 class _LiveNames(NamedTuple):
-    """The base's module-tree tensor names: the key each is stored under, and those sharing one tensor (a tied pair)
-    where the adapter rewrites a half of it."""
+    """The base's module-tree tensor names: the key each is stored under, those sharing one tensor (a tied pair) where
+    the adapter rewrites a half of it, and the hub key a save writes a module-tree name under."""
 
     stored: dict[str, str]
     tied: frozenset[str]
+    hub_name: Callable[[str], str | None]
 
 
 def _stored_tensors_equal(base_dir: str, first: str, second: str) -> bool:
@@ -420,8 +431,8 @@ def _live_names(
     base_dir: str, base_keys: Collection[str], required: Collection[str], trust_remote_code: bool, remedy: str
 ) -> _LiveNames:
     """Each tensor name of the base's module tree → the key ``base_dir`` stores it under, planned as ``from_pretrained``
-    renames the checkpoint onto the config's widest class, built without weights, and the tied pair's names where
-    ``required`` holds a half of it.
+    renames the checkpoint onto the config's widest class, built without weights, the tied pair's names where
+    ``required`` holds a half of it, and the class's export renames back to hub keys.
     A name the load fuses or splits out of other keys, or that no stored key supplies, has no entry. Raises for a
     remote-code config (an ``auto_map``) under ``trust_remote_code=False``. A class the meta device cannot build maps
     every stored key to itself when the base stores each ``required`` name verbatim; it raises naming ``remedy`` where
@@ -458,11 +469,12 @@ def _live_names(
                 f"target is stored under; {remedy}."
             ) from e
         logger.warning(f"{e} The base stores every tensor the adapter rewrites under its module path; folding there.")
-        return _LiveNames({key: key for key in base_keys}, frozenset())
+        return _LiveNames({key: key for key in base_keys}, frozenset(), build_hub_key_respeller([]))
     namespace = CheckpointNamespace.of(shell)
     plan = build_key_plan(base_keys, shell.state_dict(), namespace.conversions, namespace.base_model_prefix)
     stored = plan.live_renames()
-    return _LiveNames(stored, _tied_names(shell, stored, base_dir, required) if declares_tie else frozenset())
+    tied = _tied_names(shell, stored, base_dir, required) if declares_tie else frozenset()
+    return _LiveNames(stored, tied, build_hub_key_respeller(list(namespace.export_conversions)))
 
 
 def _read_balancing_sidecar(adapter_dir: str) -> dict[str, torch.Tensor]:
@@ -541,18 +553,18 @@ def _plan_merge(adapter_dir: str, config: dict, base_dir: str, trust_remote_code
     by_live_name.update({name: _replacement(saved) for name, saved in replacements.items()})
     model_type = detect_model_type(base_dir)
     spec = find_moe_family_spec(model_type)
-    layers = _expert_layers(experts, config, spec, base_dir)
-    by_key = {key: layer for layer in layers.values() for key in layer.hub_shapes}
     sidecar = _read_balancing_sidecar(adapter_dir)
 
     base = _base_tensors(base_dir)
     base_shapes = {key: stored.shape for key, stored in base.items()}
     remedy = _unmergeable_remedy(bool(experts))
-    stored, tied = (
+    stored, tied, hub_name = (
         _live_names(base_dir, base_shapes, by_live_name, trust_remote_code, remedy)
-        if by_live_name or sidecar
-        else _LiveNames({}, frozenset())
+        if by_live_name or sidecar or experts
+        else _LiveNames({}, frozenset(), build_hub_key_respeller([]))
     )
+    layers = _expert_layers(experts, config, spec, base_dir, hub_name)
+    by_key = {key: layer for layer in layers.values() for key in layer.hub_shapes}
     tied_rewrites = sorted(tied & set(by_live_name))
     if tied_rewrites:
         raise ValueError(
@@ -573,9 +585,9 @@ def _plan_merge(adapter_dir: str, config: dict, base_dir: str, trust_remote_code
         raise ValueError(
             f"The adapter at {adapter_dir} rewrites {len(absent)} tensor(s) the base at {base_dir} does not store "
             f"under a key of their own (e.g. {absent[:3]}): its load fuses or splits them out of other keys, its "
-            f"class builds no such module (a text-only class's keys), its hub layout respells an expert layer's path, "
-            f"or the adapter belongs to another base. The streaming merge folds a module's tensor under the key the "
-            f"base's load reads it from and an expert tensor under its layer's module path; {remedy}."
+            f"class builds no such module (a text-only class's keys), or the adapter belongs to another base. The "
+            f"streaming merge folds a module's tensor under the key the base's load reads it from and an expert "
+            f"tensor under the key the run's merged save writes it at; {remedy}."
         )
     folds = {stored[name]: fold for name, fold in by_live_name.items()}
     folds.update(_balancing_folds(sidecar, spec, stored, base_shapes, remedy))

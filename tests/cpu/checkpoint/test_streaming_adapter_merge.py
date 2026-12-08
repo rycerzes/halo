@@ -54,6 +54,7 @@ from halo.models.introspection.unwrapping import PEFT_BASE_MODEL_PREFIX
 from halo.models.moe.balancing import is_balancing_state_key
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
+from halo.models.moe.family_specs import find_moe_family_spec
 from tests.common.checkpoint_io import safetensors_state_dict, save_context
 from tests.common.inkling2 import TINY_INKLING2_TEXT, write_tiny_inkling2_release
 from tests.common.models import TINY_MUSE_SPARK_TEXT_CONFIG, TINY_QWEN3_CONFIG, TINY_QWEN35_CONFIG
@@ -69,15 +70,10 @@ from tests.common.tiny_models import (
 # One family per expert layout: interleaved fused with biases, per-expert separate, fused, per-expert renamed.
 _EXPERT_FAMILIES = ("gpt_oss", "qwen3_moe", "qwen3_5_moe_text", "laguna", "cohere2_moe")
 _PROJECTIONS = {"all": None, "down only": frozenset({"down"}), "gate only": frozenset({"gate"})}
-# The tiny families whose hub layout respells an expert layer's module path.
-_HUB_RESPELLED_EXPERT_FAMILIES = (
-    "deepseek_v4",
-    "inkling_mm_model",
-    "mistral3",
-    "nemotron_h",
-    "nemotron_h_omni",
-    "step3p7",
-)
+# The tiny families whose hub layout respells an expert layer's module path, which the merge writes back by key.
+_HUB_RESPELLED_EXPERT_FAMILIES = ("deepseek_v4", "mistral3", "nemotron_h", "nemotron_h_omni")
+# The tiny families whose save writes a fused expert tensor through a converter rather than a rename.
+_HUB_CONVERTED_EXPERT_FAMILIES = ("inkling_mm_model", "step3p7")
 
 
 def _assert_same_checkpoint(streamed: Path, reference: Path, *, changed: set[str] | None = None) -> None:
@@ -295,8 +291,21 @@ def _expert_run(
     return base, adapter, reference
 
 
-@pytest.mark.parametrize("projections", sorted(_PROJECTIONS))
-@pytest.mark.parametrize("family", _EXPERT_FAMILIES)
+def _projection_cases(family: str) -> list[str]:
+    """The ``_PROJECTIONS`` cases a family's experts carry: a gateless layout has no gate projection to adapt."""
+    spec = find_moe_family_spec(family)
+    gateless = spec is not None and spec.expert_layout.kind is ExpertLayoutKind.SEPARATE_MLP
+    return [name for name in sorted(_PROJECTIONS) if not (gateless and name == "gate only")]
+
+
+@pytest.mark.parametrize(
+    ("family", "projections"),
+    [
+        (family, case)
+        for family in _EXPERT_FAMILIES + _HUB_RESPELLED_EXPERT_FAMILIES
+        for case in _projection_cases(family)
+    ],
+)
 def test_a_native_expert_lora_merge_equals_the_merge_on_save(tmp_path, family, projections):
     base, adapter, reference = _expert_run(tmp_path, family, _PROJECTIONS[projections])
     streamed = tmp_path / "streamed"
@@ -359,9 +368,40 @@ def test_a_mixed_run_adapter_folds_both_halves(tmp_path, cp_size):
         assert torch.equal(got[key], expert_reference[key]), f"{key} differs from the merge-on-save"
 
 
-@pytest.mark.parametrize("family", _HUB_RESPELLED_EXPERT_FAMILIES)
+def test_a_mixed_adapter_over_a_respelled_hub_layout_equals_the_merge_on_save(tmp_path):
+    """Attention, Mamba and expert adapters over Nemotron-H, whose hub stores the module tree under ``backbone.``: the
+    stream writes every delta under the key the run's merged save does."""
+    torch.manual_seed(0)
+    spec = ExpertLoraSpec(r=EXPERT_LORA_RANK_MULTIPLE, alpha=2 * EXPERT_LORA_RANK_MULTIPLE)
+    model = tiny_family_model(TINY_MOE_FAMILIES["nemotron_h"]).to(torch.bfloat16)
+    model = apply_ep_layers(model, single_process_ep_config(expert_lora=spec))
+    run = make_parallelism_config(world_size=1, gpus_per_node=1, expert_lora=spec)
+    merging = make_parallelism_config(world_size=1, gpus_per_node=1, expert_lora=spec, merge_expert_lora_on_save=True)
+    base, adapter, reference, streamed = (tmp_path / name for name in ("base", "adapter", "reference", "streamed"))
+    save_ep_gathered_checkpoint(save_context(model, run, has_ep_layers=True), str(base))
+    model.name_or_path = str(base)
+    peft_model = get_peft_model(
+        model, LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "in_proj"], task_type="CAUSAL_LM")
+    )
+    _randomize_lora_b(peft_model)
+    mixed_run = {"has_ep_layers": True, "has_expert_lora": True, "training_checkpoint": True}
+    save_peft_adapters(save_context(peft_model, run, **mixed_run), str(adapter))
+    save_ep_gathered_checkpoint(save_context(peft_model, merging, **mixed_run), str(reference))
+
+    merge_peft_adapter(str(adapter), str(streamed), verbose=False)
+
+    got, stored = safetensors_state_dict(reference), safetensors_state_dict(base)
+    moved = {key for key in got if not torch.equal(got[key], stored[key])}
+    targets = {key for key in got if key.endswith(("q_proj.weight", "in_proj.weight")) or ".experts." in key}
+    assert all(key.startswith("backbone.") for key in moved), f"premise: the hub respells the tree, got {moved}"
+    assert moved == targets, f"premise: the adapter moves exactly its targets, {sorted(moved ^ targets)[:6]}"
+    _assert_same_checkpoint(streamed, reference, changed=moved)
+
+
+@pytest.mark.parametrize("family", _HUB_CONVERTED_EXPERT_FAMILIES)
 def test_an_expert_adapter_the_stream_cannot_fold_is_sent_to_the_merge_on_save(tmp_path, family):
-    """The family's hub layout respells the expert layer's path, and the in-memory merge would drop expert deltas."""
+    """The family's save writes a fused expert tensor through a converter, which no key-by-key fold reproduces, and
+    the in-memory merge would drop expert deltas."""
     _, adapter, _ = _expert_run(tmp_path, family, None)
     expert_keys = [key for key in load_file(str(adapter / ADAPTER_SAFETENSORS_FILE)) if is_expert_lora_key(key)]
     assert expert_keys, "premise: the adapter holds expert LoRA"

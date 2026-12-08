@@ -271,7 +271,7 @@ def find_expert_lora_adapter_shape(adapter_dir: str) -> ExpertAdapterShape | Non
 def reject_expert_lora_adapter(adapter_dir: str) -> None:
     """Refuse an adapter with native EP expert-LoRA deltas, which ``merge_and_unload`` drops; the in-memory merge's
     input gates run this. ``merge_peft_adapters.py`` sends such an adapter to its streaming merge instead, which folds
-    it where the base stores each expert layer under its module path."""
+    each expert tensor under the key the merged save writes it at."""
     shape = find_expert_lora_adapter_shape(adapter_dir)
     if shape is None:
         return
@@ -288,9 +288,9 @@ def reject_expert_lora_adapter(adapter_dir: str) -> None:
         )
     raise ValueError(
         f"{adapter_dir} {described} — which an in-memory PEFT merge silently drops. Merge it with "
-        f"merge_peft_adapters.py, which sends it to its streaming merge: that folds both halves where the base "
-        f"stores each expert layer under its module path, and refuses a base whose hub layout respells that path "
-        f"(a text_only_model run on a multimodal base among them). There, resume the run with "
+        f"merge_peft_adapters.py, which sends it to its streaming merge: that folds both halves under the keys the "
+        f"merged save writes, and refuses a base whose save converts an expert tensor rather than renaming it or "
+        f"that stores no such key (a text_only_model run on a multimodal base among them). There, resume the run with "
         f"merge_expert_lora_on_save=True: its gathered EP save folds both halves into a servable HF checkpoint."
     )
 
