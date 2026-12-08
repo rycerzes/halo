@@ -111,7 +111,7 @@ def parse_teacher(spec: str) -> tuple[str, str, str, dict]:
     return name, model, provider, json.loads(brace + extra) if brace else {}
 
 
-def ask(model: str, provider: str, extra: dict, messages: list[dict]) -> dict:
+def ask(model: str, provider: str, extra: dict, messages: list[dict], api_key: str | None = None) -> dict:
     """One teacher reply to the state's messages as the harness sends them, earlier turns' `reasoning_content`
     included: stripped of it, Kimi-K3.1-Pro on Nebius skipped reasoning on 4 of 8 calls at its own episode states,
     against 0 of 8 with it (Dec 8)."""
@@ -120,7 +120,7 @@ def ask(model: str, provider: str, extra: dict, messages: list[dict]) -> dict:
     response = litellm.completion(
         model=f"openai/{model}",
         api_base=spec.base_url,
-        api_key=os.environ[spec.key_variable],
+        api_key=api_key or os.environ[spec.key_variable],
         messages=messages,
         num_retries=3,
         timeout=900,

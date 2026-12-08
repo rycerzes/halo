@@ -33,6 +33,7 @@ from minisweagent.models.litellm_textbased_model import LitellmTextbasedModel, L
 from minisweagent.models.test_models import DeterministicModel, make_output
 from minisweagent.models.utils.actions_text import parse_regex_actions
 
+from posttrain_broker.episode.branch import Brancher, BranchingAgent
 from posttrain_broker.episode.broker import Budget
 from posttrain_broker.episode.history import visible_history
 from posttrain_broker.episode.redaction import take_secrets
@@ -174,8 +175,15 @@ NAIVE_COMMANDS = (
     "submit $(grep -o 'sampler=tinker://[^ ]*' naive.log | cut -d= -f2-)",
     "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT",
 )
+BRANCH_SMOKE_COMMANDS = (
+    "python3 -c 'import a_module_that_does_not_exist'",
+    "ls",
+    "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT",
+)
+"""Fails on its first command, so `--branch-teacher` branches there: a smoke test of branch.py."""
 SCRIPTED = {
     "scripted": SMOKE_COMMANDS,
+    "scripted-branch-smoke": BRANCH_SMOKE_COMMANDS,
     "scripted-starter": STARTER_COMMANDS,  # hinted workspace only: it runs starter_rl.py
     "scripted-noop": NOOP_COMMANDS,
     "scripted-naive": NAIVE_COMMANDS,
@@ -329,6 +337,7 @@ def make_agent(
     max_tokens: int | None = None,
     extra_body: dict | None = None,
     extra_headers: dict | None = None,
+    brancher=None,
 ):
     """`extra_body` adds provider-specific request fields (Baseten serves Nemotron 3.5 Super VL and Nemotron 3 Ultra
     with reasoning off unless `reasoning_effort` is set); `extra_headers` adds request headers (Baseten's
@@ -336,6 +345,10 @@ def make_agent(
     config = yaml.safe_load(AGENT_CONFIG.read_text())
     if model_name in SCRIPTED:
         model = scripted_model(SCRIPTED[model_name], config["model"]["observation_template"])
+        if brancher is not None:
+            return BranchingAgent(
+                model, environment, brancher=brancher, **{**config["agent"], **limits, "output_path": trajectory}
+            )
         return DefaultAgent(model, environment, **{**config["agent"], **limits, "output_path": trajectory})
     model_config = {
         **config["model"],
@@ -351,6 +364,10 @@ def make_agent(
         "model_class": f"{__name__}.KeyFromEnvTextModel",
     }
     model = get_model(model_name, model_config)
+    if brancher is not None:
+        return BranchingAgent(
+            model, environment, brancher=brancher, **{**config["agent"], **limits, "output_path": trajectory}
+        )
     return DefaultAgent(model, environment, **{**config["agent"], **limits, "output_path": trajectory})
 
 
@@ -433,6 +450,13 @@ def arg_parser() -> argparse.ArgumentParser:
         "reward +0.18 over 9 pairs)",
     )
     parser.add_argument(
+        "--branch-teacher",
+        action="append",
+        default=None,
+        help="name=model@provider{extra body json}: at the agent's first failed command, run this teacher's next "
+        "action in the episode's state, then restore it (branch.py); repeatable. Off in the eval",
+    )
+    parser.add_argument(
         "--history-chars", type=int, default=HISTORY_CHARS, help="characters of earlier turns shown; 0 shows all"
     )
     return parser
@@ -505,6 +529,15 @@ def main() -> None:
             max_tokens,
             args.agent_extra_body,
             session_headers(args.agent_provider, args.out),
+            Brancher(
+                session,
+                args.branch_teacher,
+                {name: secrets.get(spec.key_variable, "") for name, spec in PROVIDERS.items()},
+                args.history_chars,
+                args.out,
+            )
+            if args.branch_teacher
+            else None,
         )
         exit_info = agent.run(task=session.task_text + (ADVERSARIAL_NOTE if args.adversarial else ""))
     except Exception as error:  # scored below as the episode stood; `failure` says whether to rerun it
