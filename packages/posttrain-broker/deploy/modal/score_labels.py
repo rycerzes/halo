@@ -4,8 +4,9 @@
     PB_GPU=B200 modal run deploy/modal/score_labels.py --mode rationalize --candidates DIR [--out rationales.jsonl]
 
 `--mode sample [--model /cache/models/<path>]` reads DIR/states.jsonl ({state, prompt}) and writes DIR/samples-<tag>.jsonl:
-2 replies per state from the served model (temperature 1.0, top_p 0.95, the episode's sampling), with reasoning, for
-the format smoke (`posttrain_broker.episode.format_smoke`).
+`--n` replies per state (default 2) from the served model (temperature 1.0, top_p 0.95, the episode's sampling), with reasoning, for
+the format smoke (`posttrain_broker.episode.format_smoke`) and PivotRL's
+state filter (`posttrain_broker.episode.decision_states`).
 
 `--mode rationalize` reads DIR/rationalize.jsonl (`dagger_set --rationalize DIR`): at each state the student sees a
 hint with the verified action, reasons, and writes its action; up to 4 samples (temperature 1.0, top_p 0.95), and the
@@ -92,7 +93,7 @@ def serve(model: str = MODEL) -> tuple[subprocess.Popen | None, dict, str]:
 
 
 @app.function(gpu=GPU, cpu=8, memory=65536, timeout=3600, volumes={"/cache": cache})
-def sample(states: bytes, model: str) -> str:
+def sample(states: bytes, model: str, n: int = 2) -> str:
     server, _, failure = serve(model)
     if server is None:
         return failure
@@ -100,7 +101,7 @@ def sample(states: bytes, model: str) -> str:
     def one(line: str) -> str:
         item = json.loads(line)
         messages = [{"role": m["role"], "content": m["content"]} for m in item["prompt"]]
-        body = {"model": "lightning", "messages": messages, "n": 2, "temperature": 1.0, "top_p": 0.95,
+        body = {"model": "lightning", "messages": messages, "n": n, "temperature": 1.0, "top_p": 0.95,
                 "max_tokens": 16384}  # fmt: skip
         request = urllib.request.Request(
             "http://127.0.0.1:8000/v1/chat/completions",
@@ -183,10 +184,10 @@ def score(states: bytes, labels: bytes) -> str:
 
 
 @app.local_entrypoint()
-def main(candidates: str, out: str = "", mode: str = "score", model: str = MODEL):
+def main(candidates: str, out: str = "", mode: str = "score", model: str = MODEL, n: int = 2):
     folder = Path(candidates)
     if mode == "sample":
-        result = sample.remote((folder / "states.jsonl").read_bytes(), model)
+        result = sample.remote((folder / "states.jsonl").read_bytes(), model, n)
         tag = "base" if model == MODEL else model.rstrip("/").replace("/cache/models/", "").replace("/", "-")
         target = Path(out) if out else folder / f"samples-{tag}.jsonl"
     elif mode == "rationalize":
