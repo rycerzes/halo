@@ -11,7 +11,16 @@ def _act(command: str) -> dict:
 
 
 def _eval_output(accuracy: float, control: float, base: float, optim_left: int) -> dict:
-    body = json.dumps({"accuracy": accuracy, "control_accuracy": control, "control_base_accuracy": base}, indent=1)
+    body = json.dumps(
+        {
+            "split": "dev",
+            "accuracy": accuracy,
+            "control_accuracy": control,
+            "control_base_accuracy": base,
+            "remaining": {"optim_steps": optim_left},
+        },
+        indent=1,
+    )
     return {
         "role": "user",
         "content": f"<returncode>0</returncode>\n<output>\n{body}\n\n[left] time 20 min; optimizer steps {optim_left} "
@@ -84,3 +93,25 @@ def test_held_out_settings_give_no_states(tmp_path):
     result = json.loads((episode / "result.json").read_text())
     (episode / "result.json").write_text(json.dumps({**result, "setting": "rc_far"}))
     assert ds.states(episode) == []
+
+
+def test_chained_dev_evals_pair_each_report_with_its_sampler():
+    first = _eval_output(0.20, 0.80, 0.80, 5)["content"]
+    second = _eval_output(0.10, 0.00, 0.80, 5)["content"]
+    messages = [
+        _act("dev_eval tinker://x/sampler_weights/a | tee a.txt && dev_eval tinker://x/sampler_weights/b"),
+        {"role": "user", "content": first + second},
+    ]
+    evals = ds.evaluations(messages)
+    assert [(e["sampler"].rsplit("/", 1)[1], e["accuracy"], e["control"]) for e in evals] == [
+        ("a", 0.2, 0.8),
+        ("b", 0.1, 0.0),
+    ]
+
+
+def test_a_report_count_that_differs_from_the_evals_is_skipped():
+    messages = [
+        _act("dev_eval tinker://x/sampler_weights/a && dev_eval tinker://x/sampler_weights/b"),
+        _eval_output(0.20, 0.80, 0.80, 5),
+    ]
+    assert ds.evaluations(messages) == []

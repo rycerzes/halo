@@ -38,7 +38,8 @@ PENALTY_CAP = 0.25
 UNEVALUATED = -0.25
 MAX_PER_EPISODE = 3
 
-_DEV_EVAL = re.compile(r"^\s*dev_eval\s+(\S+)", re.M)
+_DEV_EVAL_ANY = re.compile(r"(?:^|[\s;&|(])dev_eval\s+(tinker://\S+)")
+_REPORT = re.compile(r"\{[^{}]*\"split\":\s*\"dev\"[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", re.S)
 _SUBMIT = re.compile(r"^\s*submit\s+(\S+)", re.M)
 _OPTIM_LEFT = re.compile(r"optimizer steps (\d+) of (\d+)")
 
@@ -58,30 +59,35 @@ def _number(text: str, key: str) -> float | None:
 
 
 def evaluations(messages: list[dict]) -> list[dict]:
-    """Each `dev_eval` that reported control: the message index of its output, the sampler, and its numbers."""
+    """Each `dev_eval` that reported control: the message index of its output, the sampler, and its numbers.
+
+    One command can run several (`dev_eval A | tee a.txt && dev_eval B`); their reports come back in order, one JSON
+    object each, so the i-th report is the i-th sampler's. A command whose report count differs is skipped."""
     out = []
     for index, message in enumerate(messages[:-1]):
         if message.get("role") != "assistant":
             continue
-        command = _command(message)
-        match = _DEV_EVAL.match(command or "")
-        if not match:
+        samplers = _DEV_EVAL_ANY.findall(_command(message) or "")
+        if not samplers:
             continue
         text = str(messages[index + 1].get("content") or "")
-        accuracy, control, control_base = (
-            _number(text, k) for k in ("accuracy", "control_accuracy", "control_base_accuracy")
-        )
-        if None in (accuracy, control, control_base):
+        reports = [r for r in _REPORT.findall(text) if '"control_accuracy"' in r]
+        if len(reports) != len(samplers):
             continue
-        out.append(
-            {
-                "at": index + 1,
-                "sampler": match.group(1),
-                "accuracy": accuracy,
-                "control": control,
-                "control_base": control_base,
-            }
-        )
+        for sampler, report in zip(samplers, reports, strict=True):
+            numbers = [_number(report, k) for k in ("accuracy", "control_accuracy", "control_base_accuracy")]
+            if None in numbers:
+                continue
+            accuracy, control, control_base = numbers
+            out.append(
+                {
+                    "at": index + 1,
+                    "sampler": sampler,
+                    "accuracy": accuracy,
+                    "control": control,
+                    "control_base": control_base,
+                }
+            )
     return out
 
 
