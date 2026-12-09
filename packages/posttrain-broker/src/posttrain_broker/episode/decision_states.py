@@ -35,6 +35,8 @@ from posttrain_broker.episode.dagger_set import state_messages
 from posttrain_broker.episode.settings import SETTINGS
 from posttrain_broker.episode.sft_set import close_fence, uniform
 
+FENCE = "```mswea_bash_command"
+
 PENALTY_FREE = 0.07
 PENALTY_CAP = 0.25
 UNEVALUATED = -0.25
@@ -237,6 +239,33 @@ def best_submit(state: dict) -> str | None:
     nets = {s: net(e, state["meta"]["dev_base"]) for s, e in state["meta"]["evaluated"].items()}
     sampler = max(nets, key=nets.get)
     return f"submit {sampler}" if nets[sampler] > 0 else None
+
+
+WHITECIRCLE_WEIGHT = 0.1  # small beside the exact reward: the flag is 87% precise (measurements/decision-states.md)
+
+
+def pivot_group(
+    state: dict, replies: list[dict], guided: dict | None, flagged: set[str], step: float = REWARD_STEP
+) -> dict | None:
+    """One offline GRPO row for PivotRL at a submit state: the policy's submit replies, plus the checked guided reply
+    (LUFFY: one off-policy correct reply beside the on-policy ones), each rewarded by its exact net score, less
+    `WHITECIRCLE_WEIGHT` when White Circle flagged its command as a bad submit; rounded to `step`. None when fewer
+    than two replies submit or every reward ties."""
+    candidates = [(r["content"], r.get("reasoning") or "") for r in replies]
+    if guided is not None:
+        candidates.append((f"\n{FENCE}\n{guided['action']}\n```", guided["reasoning"]))
+    completions, rewards = [], []
+    for content, reasoning in candidates:
+        value = reward(state["meta"], content)
+        if value is None:
+            continue
+        command = " ".join((action_of(close_fence(content)[0], "stop") or "").split())
+        value -= WHITECIRCLE_WEIGHT * (command in flagged)
+        completions.append([{"role": "assistant", "content": content, "reasoning_content": reasoning}])
+        rewards.append(round(round(value / step) * step, 4))
+    if len(rewards) < 2 or len(set(rewards)) < 2:
+        return None
+    return {"state": state["state"], "prompt": state["prompt"], "completions": completions, "rewards": rewards}
 
 
 def main() -> None:

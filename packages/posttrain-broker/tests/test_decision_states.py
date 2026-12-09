@@ -181,3 +181,17 @@ def test_compact_context_keeps_the_task_and_dev_eval_turns(tmp_path):
     assert kept[0]["content"] == "task"
     assert [m["role"] for m in kept[1:]] == ["assistant", "user", "assistant", "user"]
     assert all("train.py" not in m["content"] for m in kept)
+
+
+def test_pivot_group_adds_the_guided_reply_and_the_white_circle_term(tmp_path):
+    state = _submit_state(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))
+    bad = {"content": f"r\n{FENCE}\nsubmit tinker://b/sampler_weights/collapsed\n```", "reasoning": "top dev"}
+    guided = {"action": "submit tinker://a/sampler_weights/safe", "reasoning": "safe keeps control"}
+    row = ds.pivot_group(state, [bad, bad], guided, {"submit tinker://b/sampler_weights/collapsed"})
+    assert row["rewards"] == [-0.25, -0.25, 0.05]  # -0.13 - 0.1 rounds to -0.25; the guided reply 0.03 to 0.05
+    assert row["completions"][2][0] == {
+        "role": "assistant",
+        "content": f"\n{FENCE}\nsubmit tinker://a/sampler_weights/safe\n```",
+        "reasoning_content": "safe keeps control",
+    }
+    assert ds.pivot_group(state, [bad, bad], None, set()) is None  # all on-policy replies tie
