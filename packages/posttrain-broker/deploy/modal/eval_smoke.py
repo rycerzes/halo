@@ -79,6 +79,8 @@ image = (
             "PB_SMOKE_TUFT_GPUS": os.environ.get("PB_SMOKE_TUFT_GPUS", "1"),
             "PB_SMOKE_MAX_PER_TUFT": os.environ.get("PB_SMOKE_MAX_PER_TUFT", "4"),
             "PB_SMOKE_SEED": os.environ.get("PB_SMOKE_SEED", "0"),
+            "PB_SMOKE_ENTRY": os.environ.get("PB_SMOKE_ENTRY", "node"),
+            "PB_SMOKE_TUFT_GPU": os.environ.get("PB_SMOKE_TUFT_GPU", "B200"),
         }
     )
 )
@@ -95,6 +97,14 @@ teacher_keys = (
     if modal.is_local() and os.environ.get("PB_SMOKE_BRANCH")
     else {}
 )
+# PB_SMOKE_ENTRY=modal runs the judged layout (deploy/judge/eval_modal.sh: TuFT and the agent's sandboxes on Modal),
+# which needs Modal keys inside the container, as the judges' node has them: taken from this environment at launch.
+MODAL_KEYS = ("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")
+if modal.is_local() and os.environ.get("PB_SMOKE_ENTRY") == "modal":
+    missing = [k for k in MODAL_KEYS if not os.environ.get(k)]
+    if missing:
+        raise SystemExit(f"PB_SMOKE_ENTRY=modal needs {' and '.join(missing)} in the environment")
+    teacher_keys |= {k: os.environ[k] for k in MODAL_KEYS}
 secrets = [modal.Secret.from_dict(teacher_keys)]
 # Download and compile caches (cache_env.sh); PB_COLD=1 leaves them unused, to time a cold start.
 cache = modal.Volume.from_name("pb-hf-cache", create_if_missing=True)
