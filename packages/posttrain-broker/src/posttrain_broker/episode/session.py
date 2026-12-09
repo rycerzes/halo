@@ -205,6 +205,8 @@ class EpisodeSession:
         self.scorer = Scorer(service, hidden_task, self.spec, hidden_tiers, config.hidden_items, config.max_tokens)
         self.workspace = build(self.root / "workspace", self.spec, task, config.budget)
         socket_dir = self.root / "sockets"
+        if len(str(socket_dir / "broker.sock")) > 100:  # AF_UNIX paths stop at 104 bytes (macOS) or 108 (Linux)
+            socket_dir = Path(tempfile.mkdtemp(prefix="pbsk-"))
         self._control_dev_base: float | None = None
         self.state = BrokerState(meter=Meter(config.budget), dev_eval=self._dev_eval, base_model=config.base_model)
         self._servers = Servers(socket_dir, infra.tuft_url, infra.tuft_api_key, self.state)
