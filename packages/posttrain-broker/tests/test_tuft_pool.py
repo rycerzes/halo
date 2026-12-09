@@ -245,7 +245,7 @@ def test_node_mode_without_a_url_is_todays_local_server(tmp_path, monkeypatch):
 
 def test_a_modal_sandbox_with_node_tuft_checks_modal_credentials(tmp_path, monkeypatch):
     seen = evaluate_until_preflight(tmp_path, monkeypatch, "--tuft-url", "http://a", "--sandbox", "modal")
-    assert seen["checks"][0] == "modal" and "sandbox" not in seen["checks"]
+    assert seen["checks"][0] == "modal" and "sandbox" in seen["checks"]  # the Modal sandbox's own checks
 
 
 def test_no_modal_server_is_a_preflight_failure(tmp_path, monkeypatch, capsys):

@@ -99,7 +99,8 @@ def test_preflight_runs_the_modal_checks_for_a_modal_sandbox(monkeypatch):
     ]
     with httpx.Client() as client:
         checks = evaluate.preflight_checks(passthrough, ["http://tuft:10610"], client)
-    assert [c.step for c in checks] == ["gpus", "sandbox", "tuft", "hub"]
+    # TuFT on the node with the agent's sandbox on Modal: the Modal credentials are checked first.
+    assert [c.step for c in checks] == ["modal", "gpus", "sandbox", "tuft", "hub"]
     (sandbox_check,) = [c for c in checks if c.step == "sandbox"]
     assert sandbox_check.run() == "15 of 15 sandbox checks pass (Modal Sandbox)"
     assert calls == ["modal"]
