@@ -166,3 +166,10 @@ def test_counterfactual_skips_a_checkpoint_the_agent_discussed(tmp_path):
     trajectory["messages"].insert(9, {"role": "user", "content": "<returncode>0</returncode><output>x</output>"})
     (episode / "trajectory.json").write_text(json.dumps(trajectory))
     assert variants(_submit_state(episode)) == []
+
+
+def test_state_ids_carry_the_batch(tmp_path):
+    episode = tmp_path / "gate2-sft" / "results" / "eval-x"
+    episode.mkdir(parents=True)
+    state = _submit_state(_episode(episode, "tinker://b/sampler_weights/collapsed"))
+    assert state["state"].startswith("gate2-sft/eval-x:submit:")

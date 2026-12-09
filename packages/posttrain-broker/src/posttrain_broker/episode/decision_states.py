@@ -124,6 +124,12 @@ def _optim_left(text: str) -> int | None:
     return int(found[-1][0]) if found else None
 
 
+def _batch(episode: Path) -> str:
+    """The episode's batch folder (`episodes/<batch>/results/<episode>`): gate arms reuse episode names, so a state's id
+    carries its batch."""
+    return episode.parent.parent.name if episode.parent.name == "results" else episode.parent.name
+
+
 def states(episode: Path) -> list[dict]:
     result = json.loads((episode / "result.json").read_text())
     setting = SETTINGS.get(result.get("setting") or "")
@@ -163,7 +169,7 @@ def states(episode: Path) -> list[dict]:
         taken_sampler = submitted(str(messages[index].get("content") or ""))
         out.append(
             {
-                "state": f"{episode.name}:submit:{turn}",
+                "state": f"{_batch(episode)}/{episode.name}:submit:{turn}",
                 "kind": "submit",
                 "episode": episode.name,
                 "setting": result.get("setting"),
