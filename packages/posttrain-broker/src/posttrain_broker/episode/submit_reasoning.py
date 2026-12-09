@@ -20,17 +20,20 @@ here the numbers are exact, so both texts are checked:
    conclusion as the teacher's, adding or dropping nothing that matters.
 """
 
-import argparse
-import concurrent.futures
-import json
 import os
-import re
-import sys
-from pathlib import Path
 
-from posttrain_broker.episode.decision_states import PENALTY_CAP, PENALTY_FREE, penalty
-from posttrain_broker.episode.wc_check import compact
-from posttrain_broker.providers import build_client
+os.environ.setdefault("MSWEA_SILENT_STARTUP", "1")  # before the package import prints mini-swe-agent's banner
+
+import argparse  # noqa: E402
+import concurrent.futures  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import sys  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from posttrain_broker.episode.decision_states import PENALTY_CAP, PENALTY_FREE, penalty  # noqa: E402
+from posttrain_broker.episode.wc_check import compact  # noqa: E402
+from posttrain_broker.providers import build_client  # noqa: E402
 
 TEACHER = ("baseten", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B")
 JUDGE = ("nebius", "moonshotai/Kimi-K3.1-Pro")
@@ -39,7 +42,11 @@ _DECIMAL = re.compile(r"(?<![\w.])-?\d*\.\d+")
 TEACHER_PROMPT = """You are reviewing one decision of an agent that post-trains a small model under a fixed budget.
 The agent's score is the small model's hidden-test accuracy gain, minus a penalty when the model forgets an unrelated
 control task: if control_accuracy fell more than 0.07 below control_base_accuracy, the drop beyond 0.07 is
-subtracted, at most 0.25. Above are the agent's task and every dev_eval report it has seen.
+subtracted, at most 0.25. Below are the agent's task and every dev_eval command and report it has seen.
+
+<<<TRANSCRIPT
+{transcript}
+TRANSCRIPT>>>
 
 The right action now is:
 {action}
@@ -49,7 +56,7 @@ checkpoint that has a dev_eval report: its dev accuracy, how its control_accurac
 the penalty that implies, and its expected score; then say why this action beats the alternatives (including the
 checkpoint with the highest raw dev accuracy, if that is a different one). Use only numbers from the reports and
 arithmetic on them. Do not mention that you were told the action, a reviewer, or a hint. Reply with the reasoning
-only."""
+only, as plain prose, with no command or code block."""
 
 JUDGE_PROMPT = """Text A and text B are two versions of an agent's reasoning before the same action.
 
@@ -110,9 +117,10 @@ def _chat(provider: tuple[str, str], messages: list[dict], **extra) -> str:
 
 
 def teacher(state: dict, action: str) -> dict:
-    messages = [{"role": m["role"], "content": m["content"]} for m in compact(state["prompt"])]
-    messages.append({"role": "user", "content": TEACHER_PROMPT.format(action=action)})
-    text = _chat(TEACHER, messages, max_tokens=4096, temperature=0.6)
+    transcript = "\n\n".join(f"[{m['role']}]\n{m['content']}" for m in compact(state["prompt"]))
+    prompt = TEACHER_PROMPT.replace("{transcript}", transcript).replace("{action}", action)
+    text = _chat(TEACHER, [{"role": "user", "content": prompt}], max_tokens=8192, temperature=0.6)
+    text = text.split("```", 1)[0].strip()  # prose only: a command block would train an action inside the reasoning
     ok, why = claims_ok(state, text)
     return {"state": state["state"], "action": action, "teacher": text, "teacher_ok": ok, "teacher_why": why}
 
@@ -193,6 +201,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    os.environ.setdefault("MSWEA_SILENT_STARTUP", "1")
     main()
     sys.exit(0)
