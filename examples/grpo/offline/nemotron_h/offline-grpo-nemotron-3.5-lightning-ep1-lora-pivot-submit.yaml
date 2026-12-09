@@ -6,8 +6,8 @@
 # Data: rycerzes/halo-lightning-agent-pivot-rows config pivot1, 155 groups, 816 completions; prompts up to 16,271
 # tokens, completions p95 4,070.
 # Same LoRA and model settings as the SFT recipe nemotron-3.5-lightning-ep1-lora-posttrain-agent-dagger-v2.yaml.
-# No KL: with expert LoRA the reference is a second frozen copy of the model (agent-docs/training-methods/grpo/
-# offline.md#reference-model), which does not fit beside the policy on one H200; one epoch at a low rate instead.
+# KL to the run-start policy (kl_beta 0.015, as Rooster-Cogburn77's Lightning offline GRPO): with PEFT LoRA the
+# reference is the same model with the adapters off, so it costs no memory (smoke: 80.7 GB peak either way).
 # Launch: halo launch grpo/offline <this config> --model_name_or_path=<merged v2 dir>
 
 # --- Model ---
@@ -42,6 +42,7 @@ advantage_method: z_norm              # rewards are rounded to 0.05, so near-tie
 drop_degenerate_groups: true
 policy_gradient_formulation: reinforce  # -(log pi * A): the off-policy guided reply gets gradient at low probability
 loss_type: grpo                       # completions run from about 500 to 6,000 tokens; each counts alike
+kl_beta: 0.015
 min_log_prob: -3.0                    # constant: a ramp from -0.5 clamped half the negative tokens in another
                                       #   Lightning run (Rooster-Cogburn77), and some of our negatives average below -0.5
 use_chunked_grpo_logprobs: true
