@@ -2,7 +2,7 @@ import json
 
 from posttrain_broker.episode import decision_states as ds
 from posttrain_broker.episode.counterfactual import variants
-from posttrain_broker.episode.wc_check import cases, labels
+from posttrain_broker.episode.wc_check import cases, compact, labels
 
 FENCE = "```mswea_bash_command"
 
@@ -173,3 +173,11 @@ def test_state_ids_carry_the_batch(tmp_path):
     episode.mkdir(parents=True)
     state = _submit_state(_episode(episode, "tinker://b/sampler_weights/collapsed"))
     assert state["state"].startswith("gate2-sft/eval-x:submit:")
+
+
+def test_compact_context_keeps_the_task_and_dev_eval_turns(tmp_path):
+    state = _submit_state(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))
+    kept = compact(state["prompt"])
+    assert kept[0]["content"] == "task"
+    assert [m["role"] for m in kept[1:]] == ["assistant", "user", "assistant", "user"]
+    assert all("train.py" not in m["content"] for m in kept)

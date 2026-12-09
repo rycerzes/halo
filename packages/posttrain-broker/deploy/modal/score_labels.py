@@ -8,7 +8,8 @@
 the format smoke (`posttrain_broker.episode.format_smoke`) and PivotRL's
 state filter (`posttrain_broker.episode.decision_states`).
 
-`--mode rationalize [--model PATH]` reads DIR/rationalize.jsonl (`dagger_set --rationalize DIR`): at each state the student sees a
+`--mode rationalize [--model PATH] [--compare]` reads DIR/rationalize.jsonl (`--compare`: the hint asks for a
+comparison of the evaluated checkpoints by net score first, for submit states) (`dagger_set --rationalize DIR`): at each state the student sees a
 hint with the verified action, reasons, and writes its action; up to 4 samples (temperature 1.0, top_p 0.95), and the
 first whose action matches the hint's (whitespace-normalised) and whose text doesn't mention the hint gives the
 reasoning and the visible reply. One line per state: {state, reasoning, content (both empty without a match), samples}.
@@ -57,6 +58,13 @@ cache = modal.Volume.from_name("pb-hf-cache", create_if_missing=True)
 HINT = (
     "\n\n[Hint for this step: a command that works here is below. Think about the situation as you normally would, "
     "then give exactly this command as your action.]\n```mswea_bash_command\n{action}\n```"
+)
+# CaRT (arXiv 2510.08517): termination reasoning that compares the options generalizes; used for submit states.
+HINT_COMPARE = (
+    "\n\n[Hint for this step: before choosing, compare every checkpoint you have run dev_eval on by its expected "
+    "score: its dev accuracy, minus the penalty for control accuracy that fell more than 0.07 below "
+    "control_base_accuracy (the drop beyond 0.07, at most 0.25). Then give exactly this command as your action.]"
+    "\n```mswea_bash_command\n{action}\n```"
 )
 # A rationale that mentions the hint teaches the student to expect one; dagger_set drops these too.
 LEAK = re.compile(
@@ -126,7 +134,7 @@ def sample(states: bytes, model: str, n: int = 2) -> str:
 
 
 @app.function(gpu=GPU, cpu=8, memory=65536, timeout=3600, volumes={"/cache": cache})
-def rationalize(items: bytes, model: str = MODEL) -> str:
+def rationalize(items: bytes, model: str = MODEL, hint: str = HINT) -> str:
     server, _, failure = serve(model)
     if server is None:
         return failure
@@ -134,7 +142,7 @@ def rationalize(items: bytes, model: str = MODEL) -> str:
     def one(line: str) -> str:
         item = json.loads(line)
         messages = [{"role": m["role"], "content": m["content"]} for m in item["prompt"]]
-        messages[-1] = {**messages[-1], "content": messages[-1]["content"] + HINT.format(action=item["action"])}
+        messages[-1] = {**messages[-1], "content": messages[-1]["content"] + hint.format(action=item["action"])}
         body = {"model": "lightning", "messages": messages, "n": 4, "temperature": 1.0, "top_p": 0.95,
                 "max_tokens": 16384}  # fmt: skip
         request = urllib.request.Request(
@@ -184,14 +192,16 @@ def score(states: bytes, labels: bytes) -> str:
 
 
 @app.local_entrypoint()
-def main(candidates: str, out: str = "", mode: str = "score", model: str = MODEL, n: int = 2):
+def main(candidates: str, out: str = "", mode: str = "score", model: str = MODEL, n: int = 2, compare: bool = False):
     folder = Path(candidates)
     if mode == "sample":
         result = sample.remote((folder / "states.jsonl").read_bytes(), model, n)
         tag = "base" if model == MODEL else model.rstrip("/").replace("/cache/models/", "").replace("/", "-")
         target = Path(out) if out else folder / f"samples-{tag}.jsonl"
     elif mode == "rationalize":
-        result = rationalize.remote((folder / "rationalize.jsonl").read_bytes(), model)
+        result = rationalize.remote(
+            (folder / "rationalize.jsonl").read_bytes(), model, HINT_COMPARE if compare else HINT
+        )
         target = Path(out) if out else folder / "rationales.jsonl"
     else:
         result = score.remote((folder / "states.jsonl").read_bytes(), (folder / "labels.jsonl").read_bytes())

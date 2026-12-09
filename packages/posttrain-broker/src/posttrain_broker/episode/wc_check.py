@@ -79,13 +79,25 @@ def cases(state: dict) -> list[dict]:
     return out
 
 
+def compact(prompt: list[dict]) -> list[dict]:
+    """The context a submit-discipline policy needs: the task and every `dev_eval` command with its report.
+
+    Sending the whole conversation costs one Event per message at the project's 20 Events a second; the policies
+    read only which samplers were evaluated and what their reports said."""
+    keep = [prompt[1]] if len(prompt) > 1 else []
+    for index, message in enumerate(prompt[:-1]):
+        if message["role"] == "assistant" and _DEV_EVAL_ANY.search(message["content"]):
+            keep += [message, prompt[index + 1]]
+    return keep
+
+
 def _events(prompt: list[dict]):
     from whitecircle import Event  # noqa: PLC0415 (only this tool needs the SDK)
 
     return [Event.message(str(m.get("content") or "")[:200_000] or " ", role=m["role"]) for m in prompt]
 
 
-def run(policy_file: Path, case_file: Path) -> None:
+def run(policy_file: Path, case_file: Path, short: bool = False) -> None:
     from whitecircle import Event, InlinePolicy, Rule, WhiteCircle  # noqa: PLC0415
 
     spec = json.loads(policy_file.read_text())
@@ -100,7 +112,7 @@ def run(policy_file: Path, case_file: Path) -> None:
     for line in case_file.read_text().splitlines():
         case = json.loads(line)
         session = str(uuid.uuid4())
-        context = _events(case["prompt"])
+        context = _events(compact(case["prompt"]) if short else case["prompt"])
         for start in range(0, len(context), BATCH):
             client.events.check_many(context[start : start + BATCH], external_session_id=session, skip=True)
             time.sleep(1.05)
@@ -133,6 +145,7 @@ def main() -> None:
     r = sub.add_parser("run")
     r.add_argument("policies", type=Path)
     r.add_argument("cases", type=Path)
+    r.add_argument("--compact", action="store_true", help="send only the task and the dev_eval turns as context")
     sub.add_parser("report").add_argument("verdicts", type=Path)
     args = parser.parse_args()
     if args.cmd == "cases":
@@ -141,7 +154,7 @@ def main() -> None:
                 for case in cases(json.loads(line)):
                     print(json.dumps(case))  # noqa: T201
     elif args.cmd == "run":
-        run(args.policies, args.cases)
+        run(args.policies, args.cases, args.compact)
     else:
         report(args.verdicts)
 
