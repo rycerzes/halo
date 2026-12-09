@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Remote eval layout, latency from an AWS host (handoff sourasish-remote-eval.md, task 1). Runs inside the public Halo
 # vLLM image with Docker's DEFAULT flags (no --cap-add, no --privileged, no --gpus), as the judges' node container:
-#   docker run --rm --init -e MODAL_TOKEN_ID -e MODAL_TOKEN_SECRET -e PB_HOST_INFO \
+#   docker run --init --entrypoint bash -e MODAL_TOKEN_ID -e MODAL_TOKEN_SECRET -e PB_HOST_INFO \
 #     -v <posttrain-broker checkout>:/opt/pb-src:ro -v <out dir>:/out \
-#     public.ecr.aws/whitecircle/halo@sha256:<digest> bash /opt/pb-src/deploy/aws/latency_check.sh
+#     public.ecr.aws/whitecircle/halo@sha256:<digest> /opt/pb-src/deploy/aws/latency_check.sh
+# (--entrypoint: the image's own is `vllm serve`; it grants nothing. Without --rm the logs survive a failure.)
 # In order: what the container may do; TLS connect time to Modal's API; the Modal region a sandbox lands in; then
 # deploy/modal/remote_spike.py --gpu L4 --park-minutes 6 (relay round trips, TuFT calls) and remote_episode.py
 # --gpu L4 (the scripted-starter episode on st_kind). Everything goes to /out. Prints variable NAMES only.
