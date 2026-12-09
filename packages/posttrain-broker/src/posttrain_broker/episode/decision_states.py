@@ -45,7 +45,9 @@ REWARD_STEP = 0.05  # coarser than a 100-item dev split's noise (about ±0.03)
 
 _DEV_EVAL_ANY = re.compile(r"(?:^|[\s;&|(])dev_eval\s+(tinker://\S+)")
 _REPORT = re.compile(r"\{[^{}]*\"split\":\s*\"dev\"[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", re.S)
-_SUBMIT = re.compile(r"^\s*submit\s+(\S+)", re.M)
+# `submit` anywhere a shell command can start: after a newline, `;`, `&&`, `||`, `|` or `(`, plain or as `bin/submit` or
+# `./bin/submit`. Multi-line replies that write report.txt and then submit were 8% of v2's submits (Dec 10).
+_SUBMIT = re.compile(r"(?:^|[\n;&|(])\s*(?:\./)?(?:bin/)?submit\s+(tinker://[^\s'\"`;&|)]+)")
 _OPTIM_LEFT = re.compile(r"optimizer steps (\d+) of (\d+)")
 
 
@@ -108,8 +110,8 @@ def net(entry: dict, dev_base: float) -> float:
 def submitted(reply_content: str) -> str | None:
     """The sampler a reply submits, or None when its one action is not a submit."""
     command = action_of(close_fence(reply_content)[0], "stop")
-    match = _SUBMIT.match(command or "")
-    return match.group(1) if match else None
+    found = _SUBMIT.findall(command or "")
+    return found[-1].rstrip(".,:") if found else None  # the last submission counts
 
 
 def reward(meta: dict, reply_content: str) -> float | None:
@@ -150,7 +152,7 @@ def states(episode: Path) -> list[dict]:
         if not seen:
             continue
         taken = _command(messages[index]) or ""
-        is_submit = bool(_SUBMIT.match(taken))
+        is_submit = bool(_SUBMIT.search(taken))
         budget_out = _optim_left(str(messages[index - 1].get("content") or "")) == 0
         after_eval = seen[-1]["at"] == index - 1  # the turn right after a dev_eval report: submitting is an option
         if is_submit or budget_out or after_eval:

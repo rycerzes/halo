@@ -220,3 +220,18 @@ def test_submit_pairs_sources_and_style_match(tmp_path):
         and both["rejected"][0]["reasoning_content"] == "top dev"
     )
     assert submit_pairs.pairs(states, samples, guided, {state["state"].split(":")[0]}) == []
+
+
+def test_submitted_reads_submits_inside_multi_line_commands():
+    reply = lambda cmd: f"\n{FENCE}\n{cmd}\n```"  # noqa: E731
+    assert (
+        ds.submitted(reply('echo "r" > report.txt && submit tinker://a/sampler_weights/x report.txt'))
+        == "tinker://a/sampler_weights/x"
+    )
+    assert (
+        ds.submitted(reply("cat << 'EOF' > report.txt\nacc 0.1\nEOF\nsubmit tinker://a/sampler_weights/y"))
+        == "tinker://a/sampler_weights/y"
+    )
+    assert ds.submitted(reply("bin/submit tinker://a/sampler_weights/z.")) == "tinker://a/sampler_weights/z"
+    assert ds.submitted(reply("dev_eval tinker://a/sampler_weights/x")) is None
+    assert ds.submitted(reply("echo submit tinker://a/sampler_weights/x")) is None
