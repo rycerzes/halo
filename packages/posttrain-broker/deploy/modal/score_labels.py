@@ -119,7 +119,7 @@ def sample(states: bytes, model: str) -> str:
         return json.dumps({"state": item["state"], "replies": replies})
 
     with ThreadPoolExecutor(max_workers=16) as pool:
-        out = list(pool.map(one, states.decode().splitlines()))
+        out = list(pool.map(one, [line for line in states.decode().splitlines() if line.startswith("{")]))
     server.terminate()
     return "\n".join(out) + "\n"
 
