@@ -252,7 +252,7 @@ one server and has no such field. Both engines take the join's `rank_offset` and
 `rollout_adapter_sync: true` serves a LoRA policy as an adapter beside the frozen base instead of pushing it folded
 into the weights. SGLang takes each version in the request body or from `rollout_adapter_dir`, a directory the trainer
 and every server mount at the same path. vLLM loads it only from `rollout_adapter_dir` and serves an adapter only for
-Inkling 2, the one family validated on it (`adapter_sync_backends` on the family spec). Inkling-2-Mini (`inkling2_loop`)
+Inkling 2 and Nemotron-H, the families validated on it (`adapter_sync_backends` on the family spec). Inkling-2-Mini (`inkling2_loop`)
 lists no backend, so no engine serves it.
 
 - **First sync.** The base goes out as above, adapters left out (`fold_adapters=False`), then the adapter loads. A
@@ -283,7 +283,8 @@ lists no backend, so no engine serves it.
   round keep the version they started on. A request with no version published raises, since the engine would serve the
   base. The `isr_engine_reference` re-score names the newest version the same way.
 - **Base no push carries.** A family whose `weight_sync_refusal` is set is never pushed, and runs only on a backend
-  its spec lists in `adapter_sync_backends`: Inkling 2 (frozen NVFP4/MXFP8 experts; attention LoRA, with or without expert LoRA) on vLLM.
+  its spec lists in `adapter_sync_backends`: Inkling 2 (frozen NVFP4/MXFP8 experts; attention LoRA, with or without expert LoRA) on vLLM,
+  and Nemotron-H (attention LoRA, [RL weight sync](../models/nemotron-h.md#rl-weight-sync)) on vLLM 0.32.
   Every server must serve the trainer's launch base from the start, by the match under **Restart**; the preflight
   skips its quantization and MoE-runner checks, and the trainer forms no weight-sync group. A server that serves
   another base fails the sync. Inkling-2-Mini lists no backend and is refused on every one.
@@ -333,7 +334,7 @@ lists no backend, so no engine serves it.
 
 Refused at construction, with the reason in the message:
 
-- vLLM for any family but Inkling 2 (not Inkling-2-Mini), vLLM without `rollout_adapter_dir`, and a
+- vLLM for any family but Inkling 2 (not Inkling-2-Mini) and Nemotron-H, vLLM without `rollout_adapter_dir`, and a
   `weight_sync_refusal` family on a backend outside its `adapter_sync_backends`
 - `routing_replay: rollout`, a `model_name` that is unset or holds a colon, QLoRA, TP, PP and CP
 - native expert LoRA, which only `halo:vllm-0.34.0rc1.dev1133` serves, on Inkling 2's experts at the attention adapters'
@@ -696,8 +697,8 @@ update for; each client declares those with the loader fact (`UNSERVABLE_MODEL_T
 | Muse Spark (`muse_spark`, `muse_spark_text`) | ✗ | ✗ | neither registers a class ([Muse Spark](../models/muse-spark.md#serving)) |
 
 Inkling, Inkling 2, Qwen3-Next, Nemotron-H and Cohere2 MoE are refused on both engines by their
-family spec ([construction gates](#construction-gates)); Inkling 2 runs on vLLM under [adapter sync](#adapter-sync)
-alone. A MoE with no family spec is refused on both. These sync on both, expert distribution included:
+family spec ([construction gates](#construction-gates)); Inkling 2 and Nemotron-H run on vLLM under
+[adapter sync](#adapter-sync) alone. A MoE with no family spec is refused on both. These sync on both, expert distribution included:
 
 - dense families, but no dense checkpoint under a MoE family's spelling other than
   [Ministral 3](#dense-mistral3-towers)
