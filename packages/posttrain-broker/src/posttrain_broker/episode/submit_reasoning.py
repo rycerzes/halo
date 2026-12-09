@@ -36,7 +36,7 @@ from posttrain_broker.episode.decision_states import PENALTY_CAP, PENALTY_FREE, 
 from posttrain_broker.episode.wc_check import compact  # noqa: E402
 from posttrain_broker.providers import build_client  # noqa: E402
 
-LEAK = re.compile(r"\bdraft\b|\brewrit|the user|\bthey(?:'ve| have| want)\b|\bhint\b|told to|instructed", re.I)
+LEAK = re.compile(r"\bdraft\b|\brewrit|\btranscript|\breviewer|\bthe agent\b|the user|\bthey(?:'ve| have| want)\b|\bhint\b|told to|instructed", re.I)
 TEACHER = ("baseten", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B")
 JUDGE = ("nebius", "moonshotai/Kimi-K3.1-Pro")
 _DECIMAL = re.compile(r"(?<![\w.])-?\d*\.\d+")
