@@ -164,3 +164,14 @@ def test_eval_modal_needs_a_policy_or_an_agent_and_says_when_modal_keys_are_miss
     assert out.returncode == 0 and "Modal credentials: MISSING" in out.stdout
     out = eval_modal("--seed", "0", "--out", str(tmp_path / "e"), "--", "--agent-model", "scripted-starter")
     assert out.returncode == 65 and "MODAL_TOKEN_ID" in out.stderr
+
+
+def test_the_episode_keeps_modal_credentials_it_took_out_of_its_environment():
+    from posttrain_broker.episode import run
+    from posttrain_broker.episode.redaction import take_secrets
+
+    env = {"MODAL_TOKEN_ID": "ak-" + "a" * 22, "MODAL_TOKEN_SECRET": "as-" + "b" * 22, "HOME": "/home/x"}
+    secrets = take_secrets(env)
+    assert "MODAL_TOKEN_ID" not in env and "MODAL_TOKEN_SECRET" not in env  # gone from what anything could inherit
+    assert run.modal_credentials(secrets) == ("ak-" + "a" * 22, "as-" + "b" * 22)
+    assert run.modal_credentials({}) is None  # then Modal reads its own config

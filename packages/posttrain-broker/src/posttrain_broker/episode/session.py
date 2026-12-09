@@ -167,6 +167,9 @@ class Infrastructure:
     secrets: tuple[str, ...] = field(default=(), repr=False)
     """Values blanked out of every command's output, on top of the TuFT key: the agent model's key and anything else
     the operator holds. Never shown to the agent."""
+    modal_credentials: tuple[str, str] | None = field(default=None, repr=False)
+    """(MODAL_TOKEN_ID, MODAL_TOKEN_SECRET) for `sandbox="modal"`. run.py takes every secret out of its environment
+    first, so Modal's client gets them from here; None lets Modal read its own config (~/.modal.toml)."""
 
 
 class EpisodeSession:
@@ -222,8 +225,9 @@ class EpisodeSession:
                 sandbox_image,
             )
 
-            app = modal.App.lookup(os.environ.get("PB_MODAL_APP", "pb-eval"), create_if_missing=True)
-            self._remote = RemoteSandbox(app, sandbox_image(), self.workspace, socket_dir)
+            client = modal.Client.from_credentials(*infra.modal_credentials) if infra.modal_credentials else None
+            app = modal.App.lookup(os.environ.get("PB_MODAL_APP", "pb-eval"), create_if_missing=True, client=client)
+            self._remote = RemoteSandbox(app, sandbox_image(), self.workspace, socket_dir, client=client)
             environment = ModalSandboxEnvironment(
                 remote=self._remote,
                 workspace=self.workspace,

@@ -82,7 +82,16 @@ def _run(sandbox: modal.Sandbox, script: str, *, stdin: bytes | None = None, tim
 class RemoteSandbox:
     """One episode's Modal Sandbox, its relay, and the dialer on this machine that serves it."""
 
-    def __init__(self, app: modal.App, image: modal.Image, workspace: Path, socket_dir: Path, *, idle: int = 8):
+    def __init__(
+        self,
+        app: modal.App,
+        image: modal.Image,
+        workspace: Path,
+        socket_dir: Path,
+        *,
+        idle: int = 8,
+        client: modal.Client | None = None,
+    ):
         self.workspace = workspace
         self.sandbox = modal.Sandbox.create(
             "sleep",
@@ -95,6 +104,7 @@ class RemoteSandbox:
             # block_network=True refuses open ports; an empty allowlist blocks all outbound traffic instead.
             outbound_cidr_allowlist=[],
             encrypted_ports=[RELAY_PORT],
+            client=client,
         )
         token = secrets.token_urlsafe(24)
         buffer = io.BytesIO()

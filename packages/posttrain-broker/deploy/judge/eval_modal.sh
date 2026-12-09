@@ -72,7 +72,8 @@ mkdir -p "$WORK" "$out"
   "$WORK/uv/bin/python" -m pip install -q --no-cache-dir "uv==$UV_VERSION"
 }
 uv="$WORK/uv/bin/uv"
-"${clean[@]}" "$uv" venv -q --allow-existing --python "$(command -v python3)" "$WORK/broker"
+# The package needs Python 3.12 or newer: the image's python3 is 3.12; elsewhere uv finds or downloads one.
+"${clean[@]}" "$uv" venv -q --allow-existing --python '>=3.12' "$WORK/broker"
 "${clean[@]}" "$uv" pip install -q --python "$WORK/broker/bin/python" "$PKG[episode]" "modal==$MODAL_VERSION"
 
 if [ -n "$policy_url" ]; then

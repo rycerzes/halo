@@ -44,6 +44,14 @@ from posttrain_broker.episode.workspace import TUFT_PORT
 from posttrain_broker.providers import PROVIDERS
 from posttrain_broker.tasks import SCREENABLE
 
+
+def modal_credentials(secrets: dict[str, str]) -> tuple[str, str] | None:
+    """Modal's token pair, if the operator set it: take_secrets has moved it out of the environment with every other
+    secret, and the judges supply Modal only this way, so the Modal sandbox's client is given it explicitly."""
+    token_id, token_secret = secrets.get("MODAL_TOKEN_ID", ""), secrets.get("MODAL_TOKEN_SECRET", "")
+    return (token_id, token_secret) if token_id and token_secret else None
+
+
 AGENT_CONFIG = Path(__file__).with_name("agent.yaml")
 HISTORY_CHARS = 40000  # about 10-12k tokens of earlier turns, so a training row stays within 16k tokens
 
@@ -526,6 +534,7 @@ def main() -> None:
         hf_home=args.hf_home,
         sandbox="local" if args.local else args.sandbox,
         secrets=tuple(secrets.values()),
+        modal_credentials=modal_credentials(secrets),
     )
     identity = {
         "setting": args.setting,
