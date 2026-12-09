@@ -1,0 +1,82 @@
+# Offline GRPO (PivotRL at submit decisions) on NVIDIA Nemotron 3.5 Lightning, LoRA on one H200 (EP1), from the
+# DAgger SFT v2 merged checkpoint (dagger123v2-sft1/checkpoint-34), for the posttrain-broker agent.
+# Each row is one submit state of the agent's episodes (packages/posttrain-broker, episode/decision_states.py
+# pivot_group): the v2 model's own submit replies plus one checked guided reply (Nemotron 3 Ultra's comparison of the
+# evaluated checkpoints, rewritten by Lightning), rewarded by the exact net score from the state's dev_eval reports.
+# Data: rycerzes/halo-lightning-agent-pivot-rows config pivot1, 155 groups, 816 completions; prompts up to 16,271
+# tokens, completions p95 4,070.
+# Same LoRA and model settings as the SFT recipe nemotron-3.5-lightning-ep1-lora-posttrain-agent-dagger-v2.yaml.
+# No KL: with expert LoRA the reference is a second frozen copy of the model (agent-docs/training-methods/grpo/
+# offline.md#reference-model), which does not fit beside the policy on one H200; one epoch at a low rate instead.
+# Launch: halo launch grpo/offline <this config> --model_name_or_path=<merged v2 dir>
+
+# --- Model ---
+model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16  # overridden with the merged v2 directory
+moe_balancing: none                   # the router stays as v2 left it (NVIDIA freezes the router during RL)
+
+# --- Dataset ---
+dataset:
+- rycerzes/halo-lightning-agent-pivot-rows:pivot1
+test_size: 0.05
+
+# --- Parallelism ---
+expert_parallel_size: 1
+
+# --- LoRA ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- in_proj
+- out_proj
+- up_proj
+- down_proj
+merge_expert_lora_on_save: true
+
+# --- Offline GRPO ---
+advantage_method: z_norm              # rewards are rounded to 0.05, so near-ties are exact ties
+drop_degenerate_groups: true
+policy_gradient_formulation: reinforce  # -(log pi * A): the off-policy guided reply gets gradient at low probability
+loss_type: grpo                       # completions run from about 500 to 6,000 tokens; each counts alike
+initial_min_log_prob: -0.5
+use_chunked_grpo_logprobs: true
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+learning_rate: 2.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 5
+
+# --- Sequence Lengths ---
+max_prompt_length: 16384
+max_completion_length: 6144
+
+# --- Output ---
+output_dir: checkpoints/offline-grpo-nemotron-3.5-lightning-ep1-lora-pivot-submit
+save_steps: 50
+save_total_limit: 2
+save_only_model: true
+eval_strategy: steps
+eval_steps: 25
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+generate_eval_examples: false
+remove_unused_columns: false
+dataloader_num_workers: 2
+dataloader_drop_last: true
+
+# --- Tokens ---
+pad_token: <unk>
