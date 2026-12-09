@@ -1,7 +1,7 @@
 import json
 
 from posttrain_broker.episode import decision_states as ds
-from posttrain_broker.episode.submit_reasoning import claims_ok
+from posttrain_broker.episode.submit_reasoning import claims_ok, names
 
 FENCE = "```mswea_bash_command"
 
@@ -49,3 +49,9 @@ def test_wrong_arithmetic_and_missing_checkpoint_fail():
     assert claims_ok(state, "the first run is best at 0.18")[1] == "chosen checkpoint safe is not named"
     assert not claims_ok(state, "safe: control 0.81 above 0.72, penalty 0.02")[0]
     assert ds.PENALTY_FREE == 0.07
+
+
+def test_a_checkpoint_named_by_its_step_counts():
+    assert names("Step 15 also reaches 0.21", "kk8_s15")
+    assert names("Checkpoint 22 scores best", "cal_ckpt_22")
+    assert not names("Step 10 scores best", "kk8_s15")

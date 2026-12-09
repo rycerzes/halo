@@ -120,9 +120,20 @@ def claims_ok(state: dict, text: str) -> tuple[bool, str]:
         if not _matches(found, values):
             return False, f"number {found} is not a value of the state"
     chosen = state.get("action", "").rsplit("/", 1)[-1]
-    if chosen and chosen not in text:
+    if chosen and len(state["meta"]["evaluated"]) > 1 and not names(text, chosen):
         return False, f"chosen checkpoint {chosen} is not named"
     return True, ""
+
+
+def names(text: str, tag: str) -> bool:
+    """Whether `text` names the checkpoint `tag`: the tag itself, or its number as "step 15" / "checkpoint 15"."""
+    if tag in text:
+        return True
+    numbers = re.findall(r"\d+", tag)
+    return (
+        bool(numbers)
+        and re.search(rf"\b(?:step|checkpoint|ckpt|sampler|run)[\s_#-]*{numbers[-1]}\b", text, re.I) is not None
+    )
 
 
 def _chat(provider: tuple[str, str], messages: list[dict], **extra) -> str:
