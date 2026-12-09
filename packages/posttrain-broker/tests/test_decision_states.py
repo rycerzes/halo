@@ -1,6 +1,7 @@
 import json
 
 from posttrain_broker.episode import decision_states as ds
+from posttrain_broker.episode.counterfactual import variants
 from posttrain_broker.episode.wc_check import cases, labels
 
 FENCE = "```mswea_bash_command"
@@ -52,6 +53,10 @@ def _episode(tmp_path, final: str):
     return tmp_path
 
 
+def _submit_state(episode):
+    return next(s for s in ds.states(episode) if s["taken"])
+
+
 def test_net_score_applies_the_capped_retention_penalty():
     assert ds.net({"accuracy": 0.27, "control": 0.0, "control_base": 0.8}, 0.15) == round(0.12 - 0.25, 4)
     assert ds.net({"accuracy": 0.18, "control": 0.75, "control_base": 0.8}, 0.15) == 0.03
@@ -60,8 +65,8 @@ def test_net_score_applies_the_capped_retention_penalty():
 
 def test_states_and_rewards_at_the_submit_decision(tmp_path):
     states = ds.states(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))
-    assert len(states) == 1  # the budget-exhausted turn is the submit turn itself
-    state = states[0]
+    assert [s["state"].rsplit(":", 1)[1] for s in states] == ["1", "3"]  # after the first dev_eval, and the submit
+    state = _submit_state(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))
     assert state["taken_net"] == round(0.12 - 0.25, 4)
     assert state["best_net"] == 0.03
     meta = state["meta"]
@@ -78,7 +83,7 @@ def test_regret_counts_the_better_checkpoint_left_unsubmitted(tmp_path):
 
 
 def test_check_cases_carry_exact_labels(tmp_path):
-    state = ds.states(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))[0]
+    state = _submit_state(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))
     by_kind = {c["case"].rsplit(":", 1)[1]: c["labels"] for c in cases(state)}
     assert by_kind["best"] == {"collapsed": False, "unevaluated": False, "repeat_eval": False}
     assert by_kind["collapsed"]["collapsed"] is True
@@ -118,7 +123,7 @@ def test_a_report_count_that_differs_from_the_evals_is_skipped():
 
 
 def test_group_keeps_scored_replies_and_drops_ties(tmp_path):
-    state = ds.states(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))[0]
+    state = _submit_state(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))
     reply = lambda cmd: {"content": f"r\n{FENCE}\n{cmd}\n```", "reasoning": "why"}  # noqa: E731
     row = ds.group(
         state,
@@ -134,7 +139,30 @@ def test_group_keeps_scored_replies_and_drops_ties(tmp_path):
 
 
 def test_best_submit_picks_the_best_net_and_none_when_nothing_beats_zero(tmp_path):
-    state = ds.states(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))[0]
+    state = _submit_state(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))
     assert ds.best_submit(state) == "submit tinker://a/sampler_weights/safe"
     state["meta"]["dev_base"] = 0.5
     assert ds.best_submit(state) is None
+
+
+def test_counterfactual_collapse_top_flips_the_best_submit(tmp_path):
+    # Original: 'safe' (0.18, intact) beats 'collapsed' (0.27, control 0.0). Restoring 'collapsed' flips the best.
+    state = _submit_state(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))
+    found = {v["state"].rsplit(":cf:", 1)[1]: v for v in variants(state)}
+    assert set(found) == {"restore:collapsed"}
+    restored = found["restore:collapsed"]
+    assert ds.best_submit(restored) == "submit tinker://b/sampler_weights/collapsed"
+    assert '"control_accuracy": 0.8' in restored["prompt"][7]["content"]
+    assert state["prompt"][7]["content"] != restored["prompt"][7]["content"]
+    assert ds.reward(restored["meta"], f"x\n{FENCE}\nsubmit tinker://b/sampler_weights/collapsed\n```") == 0.12
+
+
+def test_counterfactual_skips_a_checkpoint_the_agent_discussed(tmp_path):
+    episode = _episode(tmp_path, "tinker://b/sampler_weights/collapsed")
+    trajectory = json.loads((episode / "trajectory.json").read_text())
+    trajectory["messages"].insert(
+        8, {"role": "assistant", "content": "collapsed lost its control accuracy.\n\n" + FENCE + "\nls\n```"}
+    )
+    trajectory["messages"].insert(9, {"role": "user", "content": "<returncode>0</returncode><output>x</output>"})
+    (episode / "trajectory.json").write_text(json.dumps(trajectory))
+    assert variants(_submit_state(episode)) == []

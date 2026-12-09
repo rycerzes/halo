@@ -38,7 +38,7 @@ from posttrain_broker.episode.sft_set import close_fence, uniform
 PENALTY_FREE = 0.07
 PENALTY_CAP = 0.25
 UNEVALUATED = -0.25
-MAX_PER_EPISODE = 3
+MAX_PER_EPISODE = 6
 REWARD_STEP = 0.05  # coarser than a 100-item dev split's noise (about ±0.03)
 
 _DEV_EVAL_ANY = re.compile(r"(?:^|[\s;&|(])dev_eval\s+(tinker://\S+)")
@@ -144,10 +144,11 @@ def states(episode: Path) -> list[dict]:
         taken = _command(messages[index]) or ""
         is_submit = bool(_SUBMIT.match(taken))
         budget_out = _optim_left(str(messages[index - 1].get("content") or "")) == 0
-        if is_submit or budget_out:
-            picked.append((turn, index, seen, taken, is_submit))
-    # Keep the submits first, then the earliest budget-exhausted turns, up to MAX_PER_EPISODE.
-    picked.sort(key=lambda p: (not p[4], p[0]))
+        after_eval = seen[-1]["at"] == index - 1  # the turn right after a dev_eval report: submitting is an option
+        if is_submit or budget_out or after_eval:
+            picked.append((turn, index, seen, taken, (not is_submit, not budget_out)))
+    # Keep the submits first, then budget-exhausted turns, then turns right after a dev_eval, up to MAX_PER_EPISODE.
+    picked.sort(key=lambda p: (p[4], p[0]))
     out = []
     for turn, index, seen, _taken, _ in sorted(picked[:MAX_PER_EPISODE], key=lambda p: p[0]):
         prompt = [*map(uniform, state_messages(trajectory, turn))]
