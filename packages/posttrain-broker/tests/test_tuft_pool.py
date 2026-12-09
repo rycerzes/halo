@@ -1,4 +1,5 @@
 import json
+import os
 import random
 import sys
 import threading
@@ -173,3 +174,89 @@ def test_a_poisoned_only_server_fails_its_episodes_without_crashing_the_eval(tmp
     assert first == (INFRA_EXIT, ["http://tuft-a"]) and later == (INFRA_EXIT, [])
     assert runs == ["eval-kk_shift-policy-s1"]
     assert "every TuFT server is quarantined" in (tmp_path / "eval-kk_shift-policy-s2.log").read_text()
+
+
+class _Stop(Exception):
+    pass
+
+
+def evaluate_until_preflight(tmp_path, monkeypatch, *argv):
+    """Run evaluate.main up to its main preflight; return what it would check and the Modal pool it asked for."""
+    seen = {"pools": []}
+
+    class FakePool:
+        def __init__(self, count, key, **kwargs):
+            seen["pools"].append({"count": count, "key": key, **kwargs})
+            self.closed = False
+
+        def start(self):
+            return [f"https://tuft-{i}.modal.run" for i in range(seen["pools"][-1]["count"])]
+
+        def close(self):
+            seen["closed"] = True
+
+        def record(self):
+            return {}
+
+    def run(checks):
+        names = [check.step for check in checks]
+        if names == ["modal"]:
+            return
+        seen["checks"] = names
+        seen["tuft"] = [check.name for check in checks if check.step == "tuft"]
+        raise _Stop
+
+    monkeypatch.setenv("TUFT_API_KEY", "")  # recorded, so evaluate's own setting is undone after the test
+    monkeypatch.delenv("TUFT_API_KEY")
+    monkeypatch.setattr(evaluate.remote_tuft, "RemoteTuftPool", FakePool)
+    monkeypatch.setattr(evaluate.preflight, "run", run)
+    monkeypatch.setattr(sys, "argv", ["evaluate", "--seed", "0", "--out", str(tmp_path), *argv])
+    with pytest.raises(_Stop):
+        evaluate.main()
+    return seen
+
+
+def test_without_a_url_tuft_starts_on_modal_with_enough_servers_and_the_sweep_config(tmp_path, monkeypatch):
+    seen = evaluate_until_preflight(tmp_path, monkeypatch, "--concurrency", "14", "--max-per-tuft", "4")
+    (pool,) = seen["pools"]
+    assert pool["count"] == 4 and pool["gpu"] == "B200"
+    assert (pool["micro_batch"], pool["max_loras"], pool["sampling_fraction"]) == (8, 16, 0.2)
+    assert pool["key"].startswith("tml-") and os.environ["TUFT_API_KEY"] == pool["key"]
+    assert seen["tuft"] == ["TuFT 0", "TuFT 1", "TuFT 2", "TuFT 3"]
+    assert "gpus" not in seen["checks"] and seen["closed"]
+
+
+def test_a_given_url_keeps_tuft_on_the_node(tmp_path, monkeypatch):
+    seen = evaluate_until_preflight(tmp_path, monkeypatch, "--tuft-url", "http://a")
+    assert seen["pools"] == [] and seen["tuft"] == ["TuFT 0"] and "gpus" in seen["checks"]
+
+
+def test_node_mode_without_a_url_is_todays_local_server(tmp_path, monkeypatch):
+    seen = evaluate_until_preflight(tmp_path, monkeypatch, "--tuft-on", "node")
+    assert seen["pools"] == [] and seen["tuft"] == ["TuFT 0"]
+
+
+def test_a_modal_sandbox_with_node_tuft_checks_modal_credentials(tmp_path, monkeypatch):
+    seen = evaluate_until_preflight(tmp_path, monkeypatch, "--tuft-url", "http://a", "--sandbox", "modal")
+    assert seen["checks"][0] == "modal" and "sandbox" not in seen["checks"]
+
+
+def test_no_modal_server_is_a_preflight_failure(tmp_path, monkeypatch, capsys):
+    class NoServer:
+        def __init__(self, *args, **kwargs):
+            self.closed = False
+
+        def start(self):
+            raise RuntimeError("no TuFT server on Modal came up")
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(evaluate.remote_tuft, "RemoteTuftPool", NoServer)
+    monkeypatch.setattr(evaluate.preflight, "run", lambda checks: None)
+    monkeypatch.setattr(sys, "argv", ["evaluate", "--seed", "0", "--out", str(tmp_path)])
+    with pytest.raises(SystemExit) as stop:
+        evaluate.main()
+    assert stop.value.code == evaluate.PREFLIGHT_EXIT
+    result = capsys.readouterr().out.strip().splitlines()[-1]
+    assert result.startswith("RESULT ") and "no TuFT server on Modal came up" in result

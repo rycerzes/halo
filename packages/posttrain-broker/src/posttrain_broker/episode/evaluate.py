@@ -11,12 +11,18 @@ server; `summary.json` records which. One whose services failed is run again onc
 `RESULT {json}`: mean reward and uplift over the training settings and over the held-out ones, the submission rate,
 and the per-setting summary from `report.py`. Before any episode, `preflight.py`'s checks run on the episodes'
 arguments; on a failure the RESULT line names it and the exit code is 2.
+
+Where TuFT runs: without `--tuft-url` (`--tuft-on modal`, the judged layout), `--tuft-servers` servers start in Modal
+GPU Sandboxes under the Modal credentials in the environment (`remote_tuft.py`), with a fresh TuFT key, and are
+terminated at the end; `summary.json` records them under `tuft`. With `--tuft-url` (or `--tuft-on node`), the
+servers are the ones given, as before, and TUFT_API_KEY comes from the environment.
 """
 
 import argparse
 import hashlib
 import json
 import os
+import secrets
 import subprocess
 import sys
 import threading
@@ -27,7 +33,7 @@ from pathlib import Path
 
 import httpx
 
-from posttrain_broker.episode import preflight, report
+from posttrain_broker.episode import preflight, remote_tuft, report
 from posttrain_broker.episode.run import INFRA_EXIT, SCRIPTED
 from posttrain_broker.episode.settings import SETTINGS
 
@@ -166,10 +172,29 @@ def summarize(root: Path, planned: set[str]) -> dict:
     }
 
 
-def preflight_checks(passthrough: list[str], tuft_urls: list[str], client: httpx.Client) -> list[preflight.Check]:
+def modal_check() -> preflight.Check:
+    """Preflight: the Modal credentials in the environment work (`remote_tuft.modal_credentials`)."""
+
+    def run() -> str:
+        try:
+            return remote_tuft.modal_credentials()
+        except Exception as error:  # noqa: BLE001  (missing module, missing or refused credentials: all say why)
+            raise preflight.PreflightError(
+                f"Modal is not usable ({type(error).__name__}: {str(error)[:300]}); set MODAL_TOKEN_ID and "
+                "MODAL_TOKEN_SECRET and install modal"
+            ) from error
+
+    return preflight.Check("modal", "Modal credentials", run)
+
+
+def preflight_checks(
+    passthrough: list[str], tuft_urls: list[str], client: httpx.Client, tuft_on_modal: bool = False
+) -> list[preflight.Check]:
     """The preflight for the episodes `passthrough` describes, with every TuFT server: no vLLM check for a scripted
     agent, and no jail checks in local mode, which runs no sandbox. Without --agent-provider the vLLM check also sends
-    one completion with AGENT_API_KEY, the key the episodes will use."""
+    one completion with AGENT_API_KEY, the key the episodes will use. With TuFT on Modal the node needs no GPU of its
+    own for TuFT, so the GPU check is left out (the vLLM check covers the policy); with the agent's sandbox on Modal
+    and TuFT on the node, the Modal credentials are checked here (with TuFT on Modal, before the servers start)."""
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--sandbox-python", type=Path, default=None)
     parser.add_argument("--agent-model", default=None)
@@ -183,7 +208,10 @@ def preflight_checks(passthrough: list[str], tuft_urls: list[str], client: httpx
     skip = {"proc", "sandbox"} if episode.local or episode.sandbox == "modal" else set()
     if episode.agent_model in SCRIPTED:
         skip.add("vllm")
-    return preflight.build_checks(
+    if tuft_on_modal:
+        skip.add("gpus")
+    first = [modal_check()] if episode.sandbox == "modal" and not tuft_on_modal else []
+    return first + preflight.build_checks(
         sandbox_python=episode.sandbox_python,
         agent_model=episode.agent_model,
         agent_api_base=episode.agent_api_base,
@@ -193,6 +221,36 @@ def preflight_checks(passthrough: list[str], tuft_urls: list[str], client: httpx
         skip=skip,
         client=client,
     )
+
+
+class _Remote:
+    """The Modal TuFT pool and the URLs it brought up."""
+
+    def __init__(self, pool: remote_tuft.RemoteTuftPool, urls: list[str]):
+        self.pool, self.urls = pool, urls
+
+
+def start_remote_tuft(args: argparse.Namespace, count: int) -> _Remote:
+    """Start the Modal TuFT servers with a TuFT key the episodes inherit (TUFT_API_KEY, unless already set). A pool
+    with no server up is a preflight failure; on any failure nothing is left running."""
+    key = os.environ.get("TUFT_API_KEY", "").strip() or "tml-" + secrets.token_urlsafe(24)
+    os.environ["TUFT_API_KEY"] = key  # run.py takes it out of its environment and blanks it from every output
+    pool = remote_tuft.RemoteTuftPool(
+        count,
+        key,
+        gpu=args.tuft_gpu,
+        timeout=args.tuft_timeout,
+        micro_batch=args.tuft_micro_batch,
+        max_loras=args.tuft_max_loras,
+        sampling_fraction=args.tuft_sampling_fraction,
+        log=lambda line: print(f"PREFLIGHT ..    {line}", flush=True),  # noqa: T201
+    )
+    try:
+        return _Remote(pool, pool.start())
+    except Exception as error:
+        pool.close()
+        print(f"PREFLIGHT FAIL TuFT on Modal: {error}", flush=True)  # noqa: T201
+        raise preflight.PreflightError(f"TuFT on Modal: {error}") from error
 
 
 def main() -> None:
@@ -213,45 +271,75 @@ def main() -> None:
         nargs="+",
         action="extend",
         default=None,
-        help="one or more TuFT servers, one per GPU, listed or repeated (default http://localhost:10610); each "
-        "episode leases one for its whole life",
+        help="one or more TuFT servers, listed or repeated; each episode leases one for its whole life. Given, TuFT "
+        "runs on the node (--tuft-on node)",
     )
+    parser.add_argument(
+        "--tuft-on",
+        choices=["modal", "node"],
+        default="modal",
+        help="modal: start the TuFT servers in Modal GPU Sandboxes (default); node: use --tuft-url (default "
+        "http://localhost:10610)",
+    )
+    parser.add_argument("--tuft-servers", type=int, default=None, help="Modal servers (default: enough for the cap)")
+    parser.add_argument("--tuft-gpu", default="B200", help="Modal GPU of each TuFT server")
+    parser.add_argument("--tuft-timeout", type=float, default=900, help="seconds for the Modal servers to come up")
+    parser.add_argument("--tuft-micro-batch", type=int, default=remote_tuft.MICRO_BATCH)
+    parser.add_argument("--tuft-max-loras", type=int, default=remote_tuft.MAX_LORAS)
+    parser.add_argument("--tuft-sampling-fraction", type=float, default=remote_tuft.SAMPLING_FRACTION)
     parser.add_argument("--label", default="policy", help="arm name in the episode folders (a-z, 0-9, _)")
     args, passthrough = parser.parse_known_args()
-    args.tuft_url = args.tuft_url or ["http://localhost:10610"]
-    tuft_servers = len(args.tuft_url)
+    on_modal = args.tuft_on == "modal" and not args.tuft_url
+    if on_modal:
+        tuft_servers = args.tuft_servers or remote_tuft.default_servers(args.concurrency, args.max_per_tuft)
+    else:
+        args.tuft_url = args.tuft_url or ["http://localhost:10610"]
+        tuft_servers = len(args.tuft_url)
     if not 1 <= args.concurrency <= args.max_per_tuft * tuft_servers:
         parser.error(
             f"--concurrency {args.concurrency}: at most {args.max_per_tuft} episodes per TuFT server "
-            f"({tuft_servers} given; see MAX_EPISODES_PER_TUFT)"
+            f"({tuft_servers} {'on Modal' if on_modal else 'given'}; see MAX_EPISODES_PER_TUFT)"
         )
-    if len(set(args.tuft_url)) != tuft_servers:
+    if not on_modal and len(set(args.tuft_url)) != tuft_servers:
         parser.error("--tuft-url: the same server is given twice")
     if "--out" in passthrough or "--setting" in passthrough or "--seed" in passthrough:
         parser.error("--out, --setting and --seed are set per episode")
     args.out.mkdir(parents=True, exist_ok=True)
-    with httpx.Client() as client:
-        try:
-            preflight.run(preflight_checks(passthrough, args.tuft_url, client))
-        except preflight.PreflightError as error:
-            print("RESULT " + json.dumps({"seed": args.seed, "preflight_failed": str(error)}), flush=True)  # noqa: T201
-            sys.exit(PREFLIGHT_EXIT)
-    episodes = plan(args.seed, args.settings, args.episodes, args.label)
-    servers = TuftPool(args.tuft_url, args.max_per_tuft)
-    with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        runs = dict(
-            zip(
-                sorted(episodes),
-                pool.map(
-                    lambda item: run_episode(args.out / item[0], item[1], passthrough, servers),
-                    sorted(episodes.items()),
-                ),
-                strict=True,
+    remote = None
+    try:
+        with httpx.Client() as client:
+            try:
+                urls = args.tuft_url
+                if on_modal:
+                    preflight.run([modal_check()])
+                    remote = start_remote_tuft(args, tuft_servers)
+                    urls = remote.urls
+                preflight.run(preflight_checks(passthrough, urls, client, tuft_on_modal=on_modal))
+            except preflight.PreflightError as error:
+                print(  # noqa: T201
+                    "RESULT " + json.dumps({"seed": args.seed, "preflight_failed": str(error)}), flush=True
+                )
+                sys.exit(PREFLIGHT_EXIT)
+        episodes = plan(args.seed, args.settings, args.episodes, args.label)
+        servers = TuftPool(urls, args.max_per_tuft)
+        with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+            runs = dict(
+                zip(
+                    sorted(episodes),
+                    pool.map(
+                        lambda item: run_episode(args.out / item[0], item[1], passthrough, servers),
+                        sorted(episodes.items()),
+                    ),
+                    strict=True,
+                )
             )
-        )
+    finally:
+        if remote is not None:
+            remote.pool.close()
     summary = {
         "seed": args.seed,
         "exit_codes": sorted({code for code, _ in runs.values()}),
+        "tuft": remote.pool.record() if remote is not None else {"on": "node", "servers": urls},
         "tuft_servers": {episode: used for episode, (_, used) in runs.items()},
         "quarantined_tuft_servers": servers.quarantined,
         **summarize(args.out, set(episodes)),
