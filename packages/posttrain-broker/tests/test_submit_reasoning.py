@@ -1,7 +1,7 @@
 import json
 
 from posttrain_broker.episode import decision_states as ds
-from posttrain_broker.episode.submit_reasoning import claims_ok, names
+from posttrain_broker.episode.submit_reasoning import claims_ok, invented_name, names
 
 FENCE = "```mswea_bash_command"
 
@@ -55,3 +55,9 @@ def test_a_checkpoint_named_by_its_step_counts():
     assert names("Step 15 also reaches 0.21", "kk8_s15")
     assert names("Checkpoint 22 scores best", "cal_ckpt_22")
     assert not names("Step 10 scores best", "kk8_s15")
+
+
+def test_an_invented_checkpoint_name_is_caught():
+    shown = "dev_eval tinker://x/sampler_weights/calendar_run1 and tinker://y/sampler_weights/sft_step24"
+    assert invented_name("I tried run2 and run3 earlier", shown) == "run2"
+    assert invented_name("calendar_run1 and step-24 and Qwen3", shown + " Qwen3-0.6B") is None

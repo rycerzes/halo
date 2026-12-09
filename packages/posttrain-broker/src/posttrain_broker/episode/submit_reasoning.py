@@ -36,7 +36,10 @@ from posttrain_broker.episode.decision_states import PENALTY_CAP, PENALTY_FREE, 
 from posttrain_broker.episode.wc_check import compact  # noqa: E402
 from posttrain_broker.providers import build_client  # noqa: E402
 
-LEAK = re.compile(r"\bdraft\b|\brewrit|\btranscript|\breviewer|\bthe agent\b|the user|\bthey(?:'ve| have| want)\b|\bhint\b|told to|instructed", re.I)
+LEAK = re.compile(
+    r"\bdraft\b|\brewrit|\btranscript|\breviewer|\bthe agent\b|the user|\bthey(?:'ve| have| want)\b|\bhint\b|told to|instructed",
+    re.I,
+)
 TEACHER = ("baseten", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B")
 JUDGE = ("nebius", "moonshotai/Kimi-K3.1-Pro")
 _DECIMAL = re.compile(r"(?<![\w.])-?\d*\.\d+")
@@ -121,10 +124,32 @@ def claims_ok(state: dict, text: str) -> tuple[bool, str]:
     for found in _DECIMAL.findall(text):
         if not _matches(found, values):
             return False, f"number {found} is not a value of the state"
+    shown = "\n".join(m["content"] for m in state["prompt"])
+    if (invented := invented_name(text, shown)) is not None:
+        return False, f"checkpoint {invented} is not in the history"
     chosen = state.get("action", "").rsplit("/", 1)[-1]
     if chosen and len(state["meta"]["evaluated"]) > 1 and not names(text, chosen):
         return False, f"chosen checkpoint {chosen} is not named"
     return True, ""
+
+
+_IDENTIFIER = re.compile(r"(?<![\w./-])([A-Za-z][\w-]*?\d[\w-]*)(?![\w./-])")
+_NUMBERED = re.compile(r"(?:step|checkpoint|ckpt|run|sampler|epoch)[-_ ]?(\d+)$", re.I)
+
+
+def invented_name(text: str, shown: str) -> str | None:
+    """A checkpoint-like name in `text` (letters and digits: `run2`, `kk_step_28`) that the history never shows, or
+    None. "step 24" style references pass when some name in the history carries that number."""
+    numbers_shown = set(re.findall(r"\d+", " ".join(re.findall(r"sampler_weights/(\S+)", shown))))
+    lowered = shown.lower()
+    for name in _IDENTIFIER.findall(text):
+        if name.lower() in lowered:
+            continue
+        numbered = _NUMBERED.match(name)
+        if numbered and numbered.group(1) in numbers_shown:
+            continue
+        return name
+    return None
 
 
 def names(text: str, tag: str) -> bool:
