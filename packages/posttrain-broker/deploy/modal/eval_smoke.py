@@ -76,6 +76,7 @@ image = (
             "PB_SMOKE_DEADLINE": str(DEADLINE),
             "PB_SMOKE_BRANCH": os.environ.get("PB_SMOKE_BRANCH", ""),
             "PB_SMOKE_BRANCH_EVERY": os.environ.get("PB_SMOKE_BRANCH_EVERY", ""),
+            "PB_SMOKE_LAUNCH": os.environ.get("PB_SMOKE_LAUNCH", ""),
             "PB_SMOKE_TUFT_GPUS": os.environ.get("PB_SMOKE_TUFT_GPUS", "1"),
             "PB_SMOKE_MAX_PER_TUFT": os.environ.get("PB_SMOKE_MAX_PER_TUFT", "4"),
             "PB_SMOKE_SEED": os.environ.get("PB_SMOKE_SEED", "0"),
@@ -151,6 +152,7 @@ def main(out: str = str(Path(tempfile.gettempdir()) / "posttrain-broker-modal"))
     model = os.environ.get("PB_SMOKE_MODEL", "") or "bf16"
     tag = model.rsplit("-", 1)[-1].lower() + ("-load" if os.environ.get("PB_SMOKE_LOAD_ONLY") == "1" else "")
     tag += "-branch" if os.environ.get("PB_SMOKE_BRANCH") else ""
+    tag += "-launch" if os.environ.get("PB_SMOKE_LAUNCH") else ""
     run = f"eval-smoke-{GPU.lower().replace(':', 'x')}-{tag}-{started:%Y%m%dT%H%M%SZ}"
     print(f"run {run}: results also go to the Volume pb-hf-cache under runs/{run}")  # noqa: T201
     log, archive = smoke.remote(run)

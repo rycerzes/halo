@@ -67,6 +67,10 @@ if [ -n "${PB_SMOKE_BRANCH:-}" ]; then
   for every in ${PB_SMOKE_BRANCH_EVERY:-}; do BRANCH+=(--branch-teacher-every "$every"); done
   echo "branching with ${#specs[@]} teachers; keys present: $(for k in NEBIUS_API_KEY BASETEN_API_KEY; do [ -n "${!k:-}" ] && printf '%s ' $k; done)"
 fi
+if [ -n "${PB_SMOKE_LAUNCH:-}" ]; then  # PivotRL data: K policy samples rolled at each of the first training launches
+  BRANCH+=(--launch-samples "$PB_SMOKE_LAUNCH")
+  echo "launch branching: $PB_SMOKE_LAUNCH samples of the policy at each of the first launches"
+fi
 EPISODES=${PB_SMOKE_EPISODES:-2} CONCURRENCY=${PB_SMOKE_CONCURRENCY:-4} MBS=${PB_SMOKE_MBS:-}
 LORAS=${PB_SMOKE_MAX_LORAS:-} FRACTION=${PB_SMOKE_FRACTION:-}
 section "eval: eval_node.sh, TuFT on GPUs ${PB_SMOKE_TUFT_GPUS:-1} (micro_batch_size ${MBS:-1}, max_loras ${LORAS:-8}, fraction ${FRACTION:-0.4}), ${PB_SMOKE_SETTINGS:-st_kind base_near}, $EPISODES each, $CONCURRENCY at a time"

@@ -180,3 +180,91 @@ def test_agent_branches_once_at_the_late_point(tmp_path, monkeypatch):
     agent = run.make_agent("scripted-test", "", _Env(), tmp_path / "t.json", {"step_limit": 20}, brancher=recorder)
     agent.run(task="TASK")
     assert [c[0] for c in recorder.calls] == ["late"]
+
+
+REPORT = '{"split": "dev", "accuracy": 0.27, "control_accuracy": 0.0, "control_base_accuracy": 0.8}'
+
+
+class LaunchEnvironment(FakeEnvironment):
+    """`train` spends 5 optimizer steps and prints a sampler path; `dev_eval` spends one and prints a report."""
+
+    def execute(self, action):
+        command = action["command"]
+        self.commands.append(command)
+        if command.startswith("dev_eval"):
+            self.session.state.meter.charge("dev_evals")
+            return {"returncode": 0, "output": REPORT, "exception_info": ""}
+        for _ in range(5):
+            self.session.state.meter.charge("optim_steps")
+        self.session.state.owned.add(f"run-{len(self.commands)}")
+        return {"returncode": 0, "output": "saved tinker://abc/sampler_weights/s1", "exception_info": ""}
+
+
+def test_launch_rolls_the_policys_samples_and_evaluates_what_they_trained(tmp_path, monkeypatch):
+    session = make_session(tmp_path)
+    session.environment = LaunchEnvironment(session)
+    asked = []
+    train = "T\n\n```mswea_bash_command\npython3 train.py\n```"
+    replies = iter([train, "T\n\n```mswea_bash_command\nls\n```", "x", train, "x"])
+
+    def ask(model, provider, extra, messages, api_key=None, api_base=""):
+        asked.append((model, provider, api_key, api_base))
+        return {"content": next(replies), "finish_reason": "stop", "reasoning": "", "reasoning_chars": 0}
+
+    monkeypatch.setattr(branch, "ask", ask)
+    brancher = Brancher(session, [], {}, 0, tmp_path, launch_samples=2, policy=("lightning", "http://v/v1", "K"))
+    at = brancher.snapshot()
+    brancher.launch(4, [{"role": "system", "content": "s"}], observe, at=at)
+
+    assert asked[0] == ("lightning", "self", "K", "http://v/v1")
+    got = records(tmp_path)
+    assert [(r["point"], r["sample"], r["trained"]) for r in got] == [("launch", 0, True), ("launch", 1, True)]
+    assert got[0]["forced_eval"]["sampler"] == "tinker://abc/sampler_weights/s1"  # the roll never evaluated
+    assert got[0]["evaluation"] == {"accuracy": 0.27, "control_accuracy": 0.0, "control_base_accuracy": 0.8}
+    assert session.state.meter.usage.optim_steps == 0 and session.state.meter.usage.dev_evals == 0
+    assert sorted(p.name for p in session.workspace.iterdir()) == ["notes.md"]
+    Brancher.discard(at)
+
+
+def test_dev_report_and_last_sampler():
+    assert branch.dev_report("noise {not json} " + REPORT + " tail")["accuracy"] == 0.27
+    assert branch.dev_report("{}") is None
+    steps = [
+        {"action": "dev_eval tinker://a/sampler_weights/x"},
+        {"executed": {"output": "tinker://b/sampler_weights/y."}},
+    ]
+    assert branch.last_sampler(steps) == "tinker://b/sampler_weights/y"
+
+
+class _MeterEnv(_Env):
+    def __init__(self, meter):
+        self.meter = meter
+
+    def execute(self, action, cwd="", *, timeout=None):
+        if action["command"].startswith("train"):
+            self.meter.charge("optim_steps")
+        return super().execute(action, cwd, timeout=timeout)
+
+
+class _LaunchRecorder(_Recorder):
+    def __init__(self, meter):
+        super().__init__()
+        self.launch_samples, self.launches, self.teachers = 2, 0, []
+        self.session = SimpleNamespace(state=SimpleNamespace(meter=meter))
+
+    def launch(self, turn, messages, observe, at=None):
+        self.launches += 1
+        self.calls.append(("launch", turn, messages[-1]["role"], at))
+        return 0.0
+
+
+def test_agent_branches_its_policy_before_the_first_two_training_launches(tmp_path, monkeypatch):
+    commands = ("ls", "train-1", "ls", "train-2", "train-3", "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT")
+    monkeypatch.setitem(run.SCRIPTED, "scripted-test", commands)
+    meter = Meter(Budget())
+    recorder = _LaunchRecorder(meter)
+    agent = run.make_agent(
+        "scripted-test", "", _MeterEnv(meter), tmp_path / "t.json", {"step_limit": 20}, brancher=recorder
+    )
+    agent.run(task="TASK")
+    assert recorder.calls == [("launch", 1, "user", "snap"), ("launch", 3, "user", "snap")]
