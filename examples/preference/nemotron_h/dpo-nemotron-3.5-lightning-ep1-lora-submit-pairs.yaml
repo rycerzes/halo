@@ -1,0 +1,70 @@
+# DPO with an SFT anchor on NVIDIA Nemotron 3.5 Lightning, LoRA on one H200 (EP1), from the DAgger SFT v2 merged
+# checkpoint, for the posttrain-broker agent's submit decisions (packages/posttrain-broker, episode/submit_pairs.py).
+# Chosen and rejected are both submits at the same state, so their shared tokens cancel in the pair (offline GRPO
+# over all-submit groups shifted mass toward submitting: notes measurements/pivot1.md); the sft term keeps the chosen
+# reply's probability from falling with the rejected one (IRPO; Agentic-DPO, arXiv 2607.10601).
+# Data: rycerzes/halo-lightning-agent-submit-pairs config dpo1, 200 pairs, prompt + reply up to 16,279 tokens.
+# Reference: PEFT, the same model with the adapters off (no second copy; agent-docs/training-methods/preference/dpo.md).
+# Launch: halo launch dpo <this config> --model_name_or_path=<merged v2 dir>
+
+# --- Model ---
+model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16  # overridden with the merged v2 directory
+moe_balancing: none
+
+# --- Parallelism ---
+expert_parallel_size: 1
+
+# --- Dataset ---
+dataset:
+- rycerzes/halo-lightning-agent-submit-pairs:dpo1
+test_size: 0.1
+
+# --- DPO ---
+beta: 0.1
+loss_type: [sigmoid, sft]
+loss_weights: [1.0, 1.0]
+
+# --- LoRA (as the SFT and GRPO recipes) ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- in_proj
+- out_proj
+- up_proj
+- down_proj
+merge_expert_lora_on_save: true
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 2
+gradient_checkpointing: true
+learning_rate: 5.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 3
+
+# --- Sequence Lengths ---
+max_length: 20480                     # prompt + reply reach 16,279 tokens; DPO truncates keep_start
+
+# --- Output ---
+output_dir: checkpoints/dpo-nemotron-3.5-lightning-ep1-lora-submit-pairs
+save_steps: 23                        # 180 train pairs at 8 a step: about one save an epoch
+save_total_limit: 2
+save_only_model: true
+eval_strategy: steps
+eval_steps: 10
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+generate_eval_examples: false
+dataloader_num_workers: 2
+
+# --- Tokens ---
+pad_token: <unk>

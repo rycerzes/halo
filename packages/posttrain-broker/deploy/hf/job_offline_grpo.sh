@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline GRPO from a merged checkpoint on Azure, inside public.ecr.aws/whitecircle/halo:hopper-1.3.0 on HF Jobs.
+# Offline GRPO (or METHOD, e.g. dpo) from a merged checkpoint on Azure, inside public.ecr.aws/whitecircle/halo:hopper-1.3.0 on HF Jobs.
 # Env: RUN_NAME, CFG_B64 (recipe), MODEL_AZ (the merged checkpoint's folder in the container, e.g.
 #   dagger123v2-sft1/checkpoint-34), AZ_CONTAINER_URL (https://<acct>.blob.core.windows.net/<container>), EXTRA (more
 #   `--key=value` overrides, e.g. "--max_steps=10 --save_strategy=no" for a smoke).
@@ -21,7 +21,7 @@ t0=$(date +%s)
 echo "model download exit $? seconds $(( $(date +%s) - t0 )) files $(find "$MODEL" -type f | wc -l)" | tee "$OUT/exit.txt"
 start=$(date +%s)
 # shellcheck disable=SC2086  # EXTRA is a list of overrides
-halo launch grpo/offline "$OUT/config.yaml" --model_name_or_path="$MODEL" --report_to=none ${EXTRA:-} \
+halo launch "${METHOD:-grpo/offline}" "$OUT/config.yaml" --model_name_or_path="$MODEL" --report_to=none ${EXTRA:-} \
   > "$OUT/train.log" 2>&1
 code=$?
 echo "train exit $code seconds $(( $(date +%s) - start ))" >> "$OUT/exit.txt"
