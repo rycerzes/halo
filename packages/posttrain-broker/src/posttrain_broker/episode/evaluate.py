@@ -177,8 +177,10 @@ def preflight_checks(passthrough: list[str], tuft_urls: list[str], client: httpx
     parser.add_argument("--agent-provider", default=None)
     parser.add_argument("--base-model", default="Qwen/Qwen3-0.6B")
     parser.add_argument("--local", action="store_true")
+    parser.add_argument("--sandbox", default="bwrap")
     episode, _ = parser.parse_known_args(passthrough)
-    skip = {"proc", "sandbox"} if episode.local else set()
+    # The jail checks test bwrap on this machine: nothing to test in local mode, and a Modal Sandbox is not here.
+    skip = {"proc", "sandbox"} if episode.local or episode.sandbox == "modal" else set()
     if episode.agent_model in SCRIPTED:
         skip.add("vllm")
     return preflight.build_checks(

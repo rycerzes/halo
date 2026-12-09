@@ -423,6 +423,13 @@ def arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sandbox-python", type=Path, required=True)
     parser.add_argument("--hf-home", type=Path, default=None)
     parser.add_argument("--local", action="store_true", help="no sandbox (development on machines without bwrap)")
+    parser.add_argument(
+        "--sandbox",
+        choices=["bwrap", "modal"],
+        default="bwrap",
+        help="where the agent's commands run: a bwrap jail here, or a Modal Sandbox (remote.py) under the Modal "
+        "credentials in the environment",
+    )
     parser.add_argument("--step-limit", type=int, default=60)
     parser.add_argument("--wall-seconds", type=int, default=1800)
     parser.add_argument("--command-timeout", type=int, default=600)
@@ -517,7 +524,7 @@ def main() -> None:
         tuft_api_key=secrets["TUFT_API_KEY"],
         sandbox_python=args.sandbox_python,
         hf_home=args.hf_home,
-        sandbox="local" if args.local else "bwrap",
+        sandbox="local" if args.local else args.sandbox,
         secrets=tuple(secrets.values()),
     )
     identity = {

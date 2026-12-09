@@ -5,6 +5,7 @@ sandbox, runs commands, and scores the last submission on the hidden split when 
 (`run.py`) drives it with mini-swe-agent in-process; the OpenEnv server drives it one tool call per step.
 """
 
+import os
 import tempfile
 import time
 from collections.abc import Callable
@@ -162,7 +163,7 @@ class Infrastructure:
     tuft_api_key: str = field(repr=False)
     sandbox_python: Path
     hf_home: Path | None = None
-    sandbox: Literal["bwrap", "local"] = "bwrap"
+    sandbox: Literal["bwrap", "local", "modal"] = "bwrap"
     secrets: tuple[str, ...] = field(default=(), repr=False)
     """Values blanked out of every command's output, on top of the TuFT key: the agent model's key and anything else
     the operator holds. Never shown to the agent."""
@@ -208,7 +209,27 @@ class EpisodeSession:
         self.state = BrokerState(meter=Meter(config.budget), dev_eval=self._dev_eval, base_model=config.base_model)
         self._servers = Servers(socket_dir, infra.tuft_url, infra.tuft_api_key, self.state)
         self._host_bridge = None
-        if infra.sandbox == "local":
+        self._remote = None
+        if infra.sandbox == "modal":
+            # modal is only needed on this path: the bwrap and local paths run without it installed.
+            import modal  # noqa: PLC0415
+
+            from posttrain_broker.episode.remote import (  # noqa: PLC0415
+                ModalSandboxEnvironment,
+                RemoteSandbox,
+                sandbox_image,
+            )
+
+            app = modal.App.lookup(os.environ.get("PB_MODAL_APP", "pb-eval"), create_if_missing=True)
+            self._remote = RemoteSandbox(app, sandbox_image(), self.workspace, socket_dir)
+            environment = ModalSandboxEnvironment(
+                remote=self._remote,
+                workspace=self.workspace,
+                base_model=config.base_model,
+                timeout=config.command_timeout,
+                memory_mb=config.command_memory_mb,
+            )
+        elif infra.sandbox == "local":
             self._host_bridge = HostBridge(socket_dir)
             environment = LocalBridgeEnvironment(
                 workspace=self.workspace,
@@ -312,6 +333,9 @@ class EpisodeSession:
         return self.result
 
     def close_services(self) -> None:
+        if getattr(self, "_remote", None) is not None:  # first: it copies the workspace back
+            self._remote.close()
+            self._remote = None
         if self._servers is not None:
             self._servers.close()
             self._servers = None
