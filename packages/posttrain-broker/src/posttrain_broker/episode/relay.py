@@ -6,7 +6,8 @@ there; when a client in the sandbox connects to 127.0.0.1:<port>, the sandbox si
 names the route in a one-line header, and from then on both sides only copy bytes. Standard library only: the
 sandbox side runs on the sandbox's interpreter.
 
-Sandbox side:  python3 relay.py serve <listen port> <token file> <route port>...
+Sandbox side:  python3 relay.py serve <listen port> <token file> [--ready=<file>] <route port>...
+               (the ready file appears once the relay listens and the node has parked its first connection)
 Node side:     Dialer(host, port, token, {route port: target}) where a target is a Unix socket path or host:port.
 """
 
@@ -42,8 +43,9 @@ async def _splice(a: tuple, b: tuple) -> None:
 class SandboxSide:
     """Parks the node's connections and hands one to each local client, prefixed with the client's route."""
 
-    def __init__(self, token: bytes):
+    def __init__(self, token: bytes, ready_file: str | None = None):
         self.token = token
+        self.ready_file = ready_file
         self.parked: asyncio.Queue = asyncio.Queue()
 
     async def on_dial(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -56,6 +58,9 @@ class SandboxSide:
             writer.close()
             return
         await self.parked.put((reader, writer))
+        if self.ready_file is not None:  # listening, and a connection is waiting: a client can now be served
+            Path(self.ready_file).touch()
+            self.ready_file = None
 
     async def _take(self) -> tuple | None:
         """The next parked connection that is still open, or None after PARK_TIMEOUT."""
@@ -82,8 +87,8 @@ class SandboxSide:
         return handle
 
 
-async def serve_sandbox(listen_port: int, token: bytes, routes: list[int]) -> None:
-    side = SandboxSide(token)
+async def serve_sandbox(listen_port: int, token: bytes, routes: list[int], ready_file: str | None = None) -> None:
+    side = SandboxSide(token, ready_file)
     servers = [await asyncio.start_server(side.on_dial, "0.0.0.0", listen_port)]
     servers += [await asyncio.start_server(side.on_client(port), "127.0.0.1", port) for port in routes]
     await asyncio.gather(*(server.serve_forever() for server in servers))
@@ -150,5 +155,7 @@ class Dialer:
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["serve"]:
-    port, token_file, *route_ports = sys.argv[2:]
-    asyncio.run(serve_sandbox(int(port), Path(token_file).read_bytes().strip(), [int(p) for p in route_ports]))
+    port, token_file, *rest = sys.argv[2:]
+    ready = next((a.split("=", 1)[1] for a in rest if a.startswith("--ready=")), None)
+    route_ports = [int(a) for a in rest if not a.startswith("--")]
+    asyncio.run(serve_sandbox(int(port), Path(token_file).read_bytes().strip(), route_ports, ready))

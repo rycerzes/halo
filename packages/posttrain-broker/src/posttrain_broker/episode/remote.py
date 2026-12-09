@@ -44,6 +44,8 @@ PIN_DATE = "2026-12-04T00:00:00Z"
 UV_VERSION = "0.13.13"
 BASE_MODEL = "Qwen/Qwen3-0.6B"
 RELAY_PORT = 17000
+RELAY_READY = "/run/relay-ready"
+"""Written by the sandbox's relay once it listens and the node has parked its first connection."""
 AGENT_UID = 1000
 SBX_PYTHON = "/opt/pb/sbx/bin/python"
 """Where eval_node.sh put the sandbox venv ($WORK/sbx with WORK=/opt/pb), so PATH reads the same to the agent."""
@@ -132,6 +134,7 @@ class RemoteSandbox:
             "serve",
             str(RELAY_PORT),
             "/run/relay-token",
+            f"--ready={RELAY_READY}",
             str(TUFT_PORT),
             str(BROKER_PORT),
         )
@@ -142,6 +145,20 @@ class RemoteSandbox:
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
         self.task = asyncio.run_coroutine_threadsafe(self.dialer.run(), self.loop)
+        self._wait_for_relay()
+
+    def _wait_for_relay(self, timeout: float = 120) -> None:
+        """Return once the sandbox's relay listens and holds a parked connection, so the first command reaches the
+        broker. Without this a fast start lost the race: the first command's request found nothing on 127.0.0.1."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if _run(self.sandbox, f"test -e {RELAY_READY}", timeout=30)[0] == 0:
+                return
+            time.sleep(0.5)
+        self.close()
+        raise RuntimeError(
+            f"the sandbox relay was not ready after {timeout:.0f} s (dial failures: {self.dialer.failures})"
+        )
 
     def run_as_root(self, script: str, *, stdin: bytes | None = None, timeout: int = 120) -> tuple[int, str]:
         """Run `script` as root in the sandbox, outside any command's rules: for checks that look at the sandbox from

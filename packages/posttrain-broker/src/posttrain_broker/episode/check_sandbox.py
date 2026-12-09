@@ -77,7 +77,7 @@ def _checks(
         (
             "broker reachable through the bridge",
             out["returncode"] == 0 and "remaining" in out["output"],
-            out["output"][:200],
+            out["output"][-300:],  # the end: a traceback's last line names the error
         )
     )
     out = run(
