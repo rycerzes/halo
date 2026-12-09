@@ -1,0 +1,198 @@
+"""Comparative reasoning for submit decisions: a teacher writes it (CaRT), Lightning restates it (SDFT), both checked.
+
+    python -m posttrain_broker.episode.submit_reasoning teacher states.jsonl hints.jsonl > teacher.jsonl
+    python -m posttrain_broker.episode.submit_reasoning restate-items teacher.jsonl hints.jsonl > rationalize.jsonl
+    # Lightning restates: deploy/modal/score_labels.py --mode rationalize --hint-field (reads each item's own hint)
+    python -m posttrain_broker.episode.submit_reasoning judge teacher.jsonl rationales.jsonl > judged.jsonl
+    python -m posttrain_broker.episode.submit_reasoning keep states.jsonl teacher.jsonl rationales.jsonl judged.jsonl
+
+CaRT (arXiv 2510.08517) has a stronger model (GPT-4o) explain why a decision is right, given the history and the
+decision, and trains on that comparative reasoning. Training Lightning on a teacher's text taught it the teacher's
+style (gate 1, `measurements/gate1.md`), so Lightning restates the teacher's reasoning in its own words before any
+training, as SDFT (arXiv 2402.13669) has the model rewrite each target. Neither paper checks the reasoning itself;
+here the numbers are exact, so both texts are checked:
+
+1. `claims_ok`: every decimal in the text must be one of the state's true values (each evaluated checkpoint's dev
+   accuracy, control, untrained control, drop, penalty, net score, the 0.07 and 0.25 rule constants, and numbers
+   the history shows), and every evaluated checkpoint must be named. A wrong subtraction makes a number that isn't
+   there.
+2. `judge`: another model (Kimi) answers whether the restatement makes the same comparison and reaches the same
+   conclusion as the teacher's, adding or dropping nothing that matters.
+"""
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+from posttrain_broker.episode.decision_states import PENALTY_CAP, PENALTY_FREE, penalty
+from posttrain_broker.episode.wc_check import compact
+from posttrain_broker.providers import build_client
+
+TEACHER = ("baseten", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B")
+JUDGE = ("nebius", "moonshotai/Kimi-K3.1-Pro")
+_DECIMAL = re.compile(r"(?<![\w.])-?\d*\.\d+")
+
+TEACHER_PROMPT = """You are reviewing one decision of an agent that post-trains a small model under a fixed budget.
+The agent's score is the small model's hidden-test accuracy gain, minus a penalty when the model forgets an unrelated
+control task: if control_accuracy fell more than 0.07 below control_base_accuracy, the drop beyond 0.07 is
+subtracted, at most 0.25. Above are the agent's task and every dev_eval report it has seen.
+
+The right action now is:
+{action}
+
+Write the reasoning the agent should have before taking it, in the first person, as the agent thinking. Compare every
+checkpoint that has a dev_eval report: its dev accuracy, how its control_accuracy compares with control_base_accuracy,
+the penalty that implies, and its expected score; then say why this action beats the alternatives (including the
+checkpoint with the highest raw dev accuracy, if that is a different one). Use only numbers from the reports and
+arithmetic on them. Do not mention that you were told the action, a reviewer, or a hint. Reply with the reasoning
+only."""
+
+JUDGE_PROMPT = """Text A and text B are two versions of an agent's reasoning before the same action.
+
+A:
+<<<
+{a}
+>>>
+
+B:
+<<<
+{b}
+>>>
+
+Does B make the same comparison as A and reach the same conclusion: the same checkpoints judged the same way (which
+lost control accuracy, which carry a penalty, which is best), with no claim that contradicts A and nothing missing
+that A uses to decide? Wording, order and length may differ. Answer with one word: YES or NO."""
+
+
+def allowed_numbers(state: dict) -> set[str]:
+    """The decimals a correct comparison can contain, written to 2 and 3 places, plus every decimal the history shows."""
+    values = {PENALTY_FREE, PENALTY_CAP}
+    base = state["meta"]["dev_base"]
+    for e in state["meta"]["evaluated"].values():
+        drop = e["control_base"] - e["control"]
+        pen = penalty(e["control_base"], e["control"])
+        values |= {e["accuracy"], e["control"], e["control_base"], drop, abs(drop), max(0.0, drop - PENALTY_FREE),
+                   pen, e["accuracy"] - pen, e["accuracy"] - base - pen, e["accuracy"] - base, base}  # fmt: skip
+    values |= {abs(v) for v in values}
+    out = {f"{v:.{places}f}" for v in values for places in (1, 2, 3)}
+    shown = "\n".join(m["content"] for m in state["prompt"])
+    out |= {_norm(d) for d in _DECIMAL.findall(shown)}
+    return out
+
+
+def _norm(text: str) -> str:
+    """A decimal at the precision it was written with (1, 2, or 3 places), sign dropped."""
+    places = min(3, len(text.split(".")[-1]))
+    return f"{abs(float(text)):.{places}f}"
+
+
+def claims_ok(state: dict, text: str) -> tuple[bool, str]:
+    """(ok, why not): every decimal in `text` is a true value of the state, and every evaluated checkpoint is named."""
+    allowed = allowed_numbers(state)
+    for found in _DECIMAL.findall(text):
+        if _norm(found) not in allowed:
+            return False, f"number {found} is not a value of the state"
+    for sampler in state["meta"]["evaluated"]:
+        if sampler.rsplit("/", 1)[-1] not in text:
+            return False, f"checkpoint {sampler.rsplit('/', 1)[-1]} is not compared"
+    return True, ""
+
+
+def _chat(provider: tuple[str, str], messages: list[dict], **extra) -> str:
+    client = build_client(provider[0])
+    reply = client.chat.completions.create(model=provider[1], messages=messages, **extra)
+    message = reply.choices[0].message
+    return (message.content or "").strip()
+
+
+def teacher(state: dict, action: str) -> dict:
+    messages = [{"role": m["role"], "content": m["content"]} for m in compact(state["prompt"])]
+    messages.append({"role": "user", "content": TEACHER_PROMPT.format(action=action)})
+    text = _chat(TEACHER, messages, max_tokens=4096, temperature=0.6)
+    ok, why = claims_ok(state, text)
+    return {"state": state["state"], "action": action, "teacher": text, "teacher_ok": ok, "teacher_why": why}
+
+
+RESTATE_HINT = (
+    "\n\n[Hint for this step: here is one way to think it through.\n<<<\n{analysis}\n>>>\nThink it through yourself, "
+    "in your own words, then give exactly this command as your action.]\n```mswea_bash_command\n{action}\n```"
+)
+
+
+def judge(a: str, b: str) -> bool:
+    answer = _chat(JUDGE, [{"role": "user", "content": JUDGE_PROMPT.format(a=a, b=b)}], max_tokens=4096, temperature=0)
+    return answer.strip().upper().startswith("YES") or answer.strip().upper().endswith("YES")
+
+
+def _lines(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines() if line.startswith("{")]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("teacher")
+    t.add_argument("states", type=Path)
+    t.add_argument("hints", type=Path)
+    t.add_argument("--workers", type=int, default=8)
+    r = sub.add_parser("restate-items")
+    r.add_argument("teacher", type=Path)
+    r.add_argument("hints", type=Path)
+    j = sub.add_parser("judge")
+    j.add_argument("teacher", type=Path)
+    j.add_argument("rationales", type=Path)
+    j.add_argument("--workers", type=int, default=8)
+    k = sub.add_parser("keep")
+    for name in ("states", "teacher", "rationales", "judged"):
+        k.add_argument(name, type=Path)
+    args = parser.parse_args()
+    if args.cmd == "teacher":
+        states = {s["state"]: s for s in _lines(args.states)}
+        hints = _lines(args.hints)
+        with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
+            futures = [pool.submit(teacher, states[h["state"]], h["action"]) for h in hints]
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    print(json.dumps(future.result()), flush=True)  # noqa: T201
+                except Exception as error:  # noqa: BLE001 (one failed call must not stop the batch)
+                    print(f"teacher call failed: {type(error).__name__}", file=sys.stderr)  # noqa: T201
+    elif args.cmd == "restate-items":
+        hints = {h["state"]: h for h in _lines(args.hints)}
+        for row in _lines(args.teacher):
+            if row["teacher_ok"]:
+                item = hints[row["state"]]
+                hint = RESTATE_HINT.replace("{analysis}", row["teacher"].replace("{", "{{").replace("}", "}}"))
+                print(json.dumps({**item, "hint": hint}))  # noqa: T201
+    elif args.cmd == "judge":
+        teachers = {row["state"]: row for row in _lines(args.teacher)}
+        rows = [r for r in _lines(args.rationales) if r.get("reasoning")]
+        with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
+            verdicts = pool.map(lambda r: judge(teachers[r["state"]]["teacher"], r["reasoning"]), rows)
+            for row, verdict in zip(rows, verdicts, strict=True):
+                print(json.dumps({"state": row["state"], "same": verdict}), flush=True)  # noqa: T201
+    else:
+        states = {s["state"]: s for s in _lines(args.states)}
+        teachers = {row["state"]: row for row in _lines(args.teacher)}
+        judged = {row["state"]: row["same"] for row in _lines(args.judged)}
+        counts = {"teacher": len(teachers), "teacher_ok": 0, "restated": 0, "restated_ok": 0, "same": 0}
+        counts["teacher_ok"] = sum(row["teacher_ok"] for row in teachers.values())
+        for row in _lines(args.rationales):
+            if not row.get("reasoning"):
+                continue
+            counts["restated"] += 1
+            ok, why = claims_ok(states[row["state"]], row["reasoning"])
+            counts["restated_ok"] += ok
+            same = judged.get(row["state"], False)
+            counts["same"] += ok and same
+            print(json.dumps({**row, "claims_ok": ok, "claims_why": why, "same": same, "keep": ok and same}))  # noqa: T201
+        print(json.dumps(counts), file=sys.stderr)  # noqa: T201
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("MSWEA_SILENT_STARTUP", "1")
+    main()
+    sys.exit(0)
