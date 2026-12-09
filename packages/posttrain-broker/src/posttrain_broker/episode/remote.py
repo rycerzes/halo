@@ -7,7 +7,8 @@ bwrap jail's rules as far as a long-lived sandbox allows:
 
 - it runs as an unprivileged user in a fresh session, with only the workspace's variables (`sandbox_env`) and the
   same memory caps; every process that user owns is killed when the command ends;
-- /tmp and /dev/shm are emptied after every command, as each bwrap jail got a fresh /tmp;
+- /tmp and /dev/shm are emptied after every command, as each bwrap jail got a fresh /tmp (all but the workspace,
+  when this machine's path for it is under /tmp);
 - the system, the sandbox Python and the tokenizer cache belong to root and are read-only to that user; only the
   workspace is writable; the relay's token is readable by root only.
 
@@ -130,12 +131,15 @@ class RemoteSandbox:
     def execute(self, command: str, env: dict[str, str], timeout: int) -> tuple[int, str, bool]:
         """Run one command as the agent user; returns (exit code, output, timed out)."""
         variables = " ".join(shlex.quote(f"{k}={v}") for k, v in {**env, "LANG": "C.UTF-8"}.items())
+        ws = shlex.quote(str(self.workspace))
         script = (
             f"cd {shlex.quote(str(self.workspace))} && "
             f"timeout --signal=KILL {int(timeout)} setpriv --reuid={AGENT_UID} --regid={AGENT_UID} --clear-groups "
             f"setsid env -i {variables} bash -c {shlex.quote(command)} 2>&1; code=$?; "
             f"pkill -KILL -u {AGENT_UID} 2>/dev/null; "
-            "find /tmp /dev/shm -mindepth 1 -delete 2>/dev/null; "
+            # The workspace keeps this machine's path, which can be under /tmp (an --out of /tmp/eval-seed0): spare
+            # it and what is in it. Its parent directories stay because they are not empty.
+            f"find /tmp /dev/shm -mindepth 1 -not -path {ws} -not -path {ws}/'*' -delete 2>/dev/null; "
             "exit $code"
         )
         started = time.monotonic()
