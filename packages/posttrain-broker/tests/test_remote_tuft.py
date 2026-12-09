@@ -118,3 +118,49 @@ def test_the_launch_command_carries_no_key():
     assert "tml-" not in script and "os.environ['TUFT_API_KEY']" in script
     encoded = re.search(r"b64decode\('([^']+)'\)", script).group(1)
     assert "@KEY@" in base64.b64decode(encoded).decode()
+
+
+def eval_modal(*argv, env=None):
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+
+    environ = {k: v for k, v in os.environ.items() if not k.startswith("MODAL_TOKEN")} | (env or {})
+    return subprocess.run(
+        ["bash", str(PACKAGE / "deploy/judge/eval_modal.sh"), *argv],
+        capture_output=True,
+        text=True,
+        env=environ,
+        check=False,
+    )
+
+
+def test_eval_modal_dry_run_prints_the_plan_and_starts_nothing(tmp_path):
+    out = eval_modal(
+        "--policy-url",
+        "http://vllm:8000/v1",
+        "--seed",
+        "5001",
+        "--out",
+        str(tmp_path / "e"),
+        "--tuft-gpu",
+        "L4",
+        "--dry-run",
+        env={"MODAL_TOKEN_ID": "x", "MODAL_TOKEN_SECRET": "y", "PB_WORK": str(tmp_path / "w")},
+    )
+    assert out.returncode == 0, out.stderr
+    plan = out.stdout
+    assert "--tuft-on modal --tuft-gpu L4" in plan and "--sandbox modal" in plan
+    assert "--agent-model openai/lightning --agent-api-base http://vllm:8000/v1" in plan
+    assert "Modal credentials: set" in plan
+    assert not (tmp_path / "w").exists() and not (tmp_path / "e").exists()
+
+
+def test_eval_modal_needs_a_policy_or_an_agent_and_says_when_modal_keys_are_missing(tmp_path):
+    out = eval_modal("--seed", "0", "--out", str(tmp_path / "e"), "--dry-run")
+    assert out.returncode == 64 and "--policy-url is required" in out.stderr
+    out = eval_modal(
+        "--seed", "0", "--out", str(tmp_path / "e"), "--dry-run", "--", "--agent-model", "scripted-starter"
+    )
+    assert out.returncode == 0 and "Modal credentials: MISSING" in out.stdout
+    out = eval_modal("--seed", "0", "--out", str(tmp_path / "e"), "--", "--agent-model", "scripted-starter")
+    assert out.returncode == 65 and "MODAL_TOKEN_ID" in out.stderr
