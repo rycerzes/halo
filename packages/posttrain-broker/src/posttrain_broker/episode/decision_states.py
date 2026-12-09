@@ -3,6 +3,7 @@
     python -m posttrain_broker.episode.decision_states states <episode dir>... > states.jsonl
     python -m posttrain_broker.episode.decision_states stats states.jsonl
     python -m posttrain_broker.episode.decision_states regret <episode dir>...
+    python -m posttrain_broker.episode.decision_states rows states.jsonl samples.jsonl > rows.jsonl
 
 Gate 2 (`measurements/gate2.md` in the notes repo) lost its reward at the submit decision: the agent saw a checkpoint's
 control accuracy collapse in `dev_eval` and submitted it anyway, while an evaluated checkpoint with control intact was
@@ -37,6 +38,7 @@ PENALTY_FREE = 0.07
 PENALTY_CAP = 0.25
 UNEVALUATED = -0.25
 MAX_PER_EPISODE = 3
+REWARD_STEP = 0.05  # coarser than a 100-item dev split's noise (about ±0.03)
 
 _DEV_EVAL_ANY = re.compile(r"(?:^|[\s;&|(])dev_eval\s+(tinker://\S+)")
 _REPORT = re.compile(r"\{[^{}]*\"split\":\s*\"dev\"[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", re.S)
@@ -202,13 +204,50 @@ def regret(episode: Path) -> dict | None:
     }
 
 
+def group(state: dict, replies: list[dict], step: float = REWARD_STEP) -> dict | None:
+    """One offline GRPO row (Halo's `prompt`/`completions`/`rewards`) from a state and its sampled replies, or None.
+
+    Replies without a reward (not a submit) are left out. Rewards are rounded to `step`, coarser than the noise of a
+    100-item dev split, so near-ties become ties; a group with fewer than two scored replies or no spread after
+    rounding teaches nothing (PivotRL keeps only states where the policy's samples disagree) and gives None."""
+    completions, rewards = [], []
+    for reply in replies:
+        value = reward(state["meta"], reply["content"])
+        if value is None:
+            continue
+        message = {"role": "assistant", "content": reply["content"], "reasoning_content": reply.get("reasoning") or ""}
+        completions.append([message])
+        rewards.append(round(round(value / step) * step, 4))
+    if len(rewards) < 2 or len(set(rewards)) < 2:
+        return None
+    return {"state": state["state"], "prompt": state["prompt"], "completions": completions, "rewards": rewards}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name in ("states", "regret"):
         sub.add_parser(name).add_argument("episodes", nargs="+", type=Path)
     sub.add_parser("stats").add_argument("file", type=Path)
+    rows_cmd = sub.add_parser("rows")
+    rows_cmd.add_argument("states", type=Path)
+    rows_cmd.add_argument("samples", type=Path)
     args = parser.parse_args()
+    if args.cmd == "rows":
+        by_state = {s["state"]: s for s in map(json.loads, args.states.read_text().splitlines())}
+        kept = scored = total = 0
+        for line in args.samples.read_text().splitlines():
+            if not line.startswith("{"):
+                continue
+            sample = json.loads(line)
+            total += 1
+            replies = sample["replies"]
+            scored += any(reward(by_state[sample["state"]]["meta"], r["content"]) is not None for r in replies)
+            if (row := group(by_state[sample["state"]], replies)) is not None:
+                kept += 1
+                print(json.dumps(row))  # noqa: T201
+        print(json.dumps({"states": total, "with_a_submit": scored, "groups_kept": kept}), file=sys.stderr)  # noqa: T201
+        return
     if args.cmd == "states":
         for episode in args.episodes:
             if (episode / "result.json").exists() and (episode / "trajectory.json").exists():

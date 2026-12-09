@@ -115,3 +115,19 @@ def test_a_report_count_that_differs_from_the_evals_is_skipped():
         _eval_output(0.20, 0.80, 0.80, 5),
     ]
     assert ds.evaluations(messages) == []
+
+
+def test_group_keeps_scored_replies_and_drops_ties(tmp_path):
+    state = ds.states(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))[0]
+    reply = lambda cmd: {"content": f"r\n{FENCE}\n{cmd}\n```", "reasoning": "why"}  # noqa: E731
+    row = ds.group(
+        state,
+        [
+            reply("submit tinker://a/sampler_weights/safe"),
+            reply("submit tinker://b/sampler_weights/collapsed"),
+            reply("budget"),
+        ],
+    )
+    assert row["rewards"] == [0.05, -0.15]
+    assert row["completions"][0][0]["reasoning_content"] == "why"
+    assert ds.group(state, [reply("submit tinker://a/sampler_weights/safe")] * 2) is None
