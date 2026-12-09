@@ -7,9 +7,14 @@ bwrap jail's rules as far as a long-lived sandbox allows:
 
 - it runs as an unprivileged user in a fresh session, with only the workspace's variables (`sandbox_env`) and the
   same memory caps; every process that user owns is killed when the command ends;
-- /tmp and /dev/shm are emptied after every command, as each bwrap jail got a fresh /tmp;
+- /tmp and /dev/shm are emptied after every command, as each bwrap jail got a fresh /tmp (all but the workspace,
+  when this machine's path for it is under /tmp);
 - the system, the sandbox Python and the tokenizer cache belong to root and are read-only to that user; only the
-  workspace is writable; the relay's token is readable by root only.
+  workspace is writable; the relay's token is readable by root only;
+- name lookups through the C library fail (`/etc/nsswitch.conf` gets `hosts: files`). Outbound traffic is blocked,
+  but Modal's own resolver (172.21.0.1, named in its read-only `/etc/resolv.conf`) still answers a query sent to it
+  directly, so a DNS channel remains for a program that builds its own queries. The sandbox holds no secret: the
+  hidden split and TuFT's key stay on this machine.
 
 The workspace is built here as before, copied in at the start under the same absolute path, and copied back by
 `cleanup()`, so the episode's outputs look as they did. Requires `modal` and Modal credentials in the environment.
@@ -114,7 +119,8 @@ class RemoteSandbox:
         code, out = _run(
             self.sandbox,
             f"set -e; umask 077; head -c {len(token)} > /run/relay-token; umask 022; mkdir -p {ws}; "
-            f"tar -xf - -C {ws}; chown -R {AGENT_UID}:{AGENT_UID} {ws}",
+            f"tar -xf - -C {ws}; chown -R {AGENT_UID}:{AGENT_UID} {ws}; "
+            f"sed -i 's/^hosts:.*/hosts: files/' /etc/nsswitch.conf",
             stdin=token.encode() + buffer.getvalue(),
         )
         if code != 0:
@@ -137,15 +143,41 @@ class RemoteSandbox:
         self.thread.start()
         self.task = asyncio.run_coroutine_threadsafe(self.dialer.run(), self.loop)
 
+    def run_as_root(self, script: str, *, stdin: bytes | None = None, timeout: int = 120) -> tuple[int, str]:
+        """Run `script` as root in the sandbox, outside any command's rules: for checks that look at the sandbox from
+        outside the agent (`check_sandbox.py`)."""
+        code, out = _run(self.sandbox, script, stdin=stdin, timeout=timeout)
+        return code, out.decode("utf-8", errors="replace")
+
+    def processes_running(self, text: str) -> list[str]:
+        """Command lines of the sandbox's processes that contain `text` (the text is sent on stdin, so the scan's own
+        command line never matches)."""
+        scan = (
+            "import os, sys\n"
+            "text = sys.stdin.read()\n"
+            "for pid in filter(str.isdigit, os.listdir('/proc')):\n"
+            "    try:\n"
+            "        line = open(f'/proc/{pid}/cmdline', 'rb').read().replace(b'\\0', b' ').decode(errors='replace')\n"
+            "    except OSError:\n"
+            "        continue\n"
+            "    if text in line and int(pid) != os.getpid():\n"
+            "        print(line.strip())\n"
+        )
+        _, out = self.run_as_root(f"python3 -I -c {shlex.quote(scan)}", stdin=text.encode())
+        return [line for line in out.splitlines() if line.strip()]
+
     def execute(self, command: str, env: dict[str, str], timeout: int) -> tuple[int, str, bool]:
         """Run one command as the agent user; returns (exit code, output, timed out)."""
         variables = " ".join(shlex.quote(f"{k}={v}") for k, v in {**env, "LANG": "C.UTF-8"}.items())
+        ws = shlex.quote(str(self.workspace))
         script = (
             f"cd {shlex.quote(str(self.workspace))} && "
             f"timeout --signal=KILL {int(timeout)} setpriv --reuid={AGENT_UID} --regid={AGENT_UID} --clear-groups "
             f"setsid env -i {variables} bash -c {shlex.quote(command)} 2>&1; code=$?; "
             f"pkill -KILL -u {AGENT_UID} 2>/dev/null; "
-            "find /tmp /dev/shm -mindepth 1 -delete 2>/dev/null; "
+            # The workspace keeps this machine's path, which can be under /tmp (an --out of /tmp/eval-seed0): spare
+            # it and what is in it. Its parent directories stay because they are not empty.
+            f"find /tmp /dev/shm -mindepth 1 -not -path {ws} -not -path {ws}/'*' -delete 2>/dev/null; "
             "exit $code"
         )
         started = time.monotonic()

@@ -205,8 +205,9 @@ def preflight_checks(
     parser.add_argument("--local", action="store_true")
     parser.add_argument("--sandbox", default="bwrap")
     episode, _ = parser.parse_known_args(passthrough)
-    # The jail checks test bwrap on this machine: nothing to test in local mode, and a Modal Sandbox is not here.
-    skip = {"proc", "sandbox"} if episode.local or episode.sandbox == "modal" else set()
+    # Local mode runs no sandbox. A Modal Sandbox needs no jail on this machine (no /proc mount), but its own
+    # checks run in one throwaway Sandbox.
+    skip = {"proc", "sandbox"} if episode.local else {"proc"} if episode.sandbox == "modal" else set()
     if episode.agent_model in SCRIPTED:
         skip.add("vllm")
     if tuft_on_modal:
@@ -218,6 +219,7 @@ def preflight_checks(
         agent_api_base=episode.agent_api_base,
         tuft_urls=tuft_urls,
         agent_api_key=None if episode.agent_provider else os.environ.get("AGENT_API_KEY", "").strip(),
+        sandbox_kind="modal" if episode.sandbox == "modal" else "bwrap",
         base_model=episode.base_model,
         skip=skip,
         client=client,

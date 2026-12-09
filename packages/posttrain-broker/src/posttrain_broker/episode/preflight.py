@@ -61,12 +61,13 @@ def proc() -> str:
         raise PreflightError(str(error)) from error
 
 
-def sandbox(sandbox_python: Path) -> str:
-    results = check_sandbox.run_checks(sandbox_python)
+def sandbox(sandbox_python: Path | None, kind: str = "bwrap") -> str:
+    """The sandbox checks: the bwrap jail on this machine, or one Modal Sandbox as the remote layout starts it."""
+    results = check_sandbox.run_modal_checks() if kind == "modal" else check_sandbox.run_checks(sandbox_python)
     failed = [f"{name} ({detail.strip()[-160:]})" for name, ok, detail in results if not ok]
     if failed:
         raise PreflightError(f"{len(failed)} of {len(results)} sandbox checks failed: " + "; ".join(failed))
-    return f"{len(results)} of {len(results)} sandbox checks pass"
+    return f"{len(results)} of {len(results)} sandbox checks pass" + (" (Modal Sandbox)" if kind == "modal" else "")
 
 
 def served_name(agent_model: str) -> str:
@@ -129,13 +130,16 @@ def build_checks(
     agent_api_base: str | None,
     tuft_urls: list[str],
     agent_api_key: str | None = None,
+    sandbox_kind: str = "bwrap",
     base_model: str,
     skip: set[str],
     client: httpx.Client,
 ) -> list[Check]:
     """The checks to run, in order. A step is left out when skipped or when its input is not given."""
     checks = [Check("gpus", "GPUs visible", gpus), Check("proc", "jail mounts /proc", proc)]
-    if sandbox_python is not None:
+    if sandbox_kind == "modal":
+        checks.append(Check("sandbox", "sandbox checks", lambda: sandbox(None, "modal")))
+    elif sandbox_python is not None:
         checks.append(Check("sandbox", "sandbox checks", lambda: sandbox(sandbox_python)))
     if agent_model and agent_api_base:
         checks.append(Check("vllm", "policy served", lambda: vllm(agent_api_base, agent_model, client, agent_api_key)))
