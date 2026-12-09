@@ -77,3 +77,10 @@ def test_check_cases_carry_exact_labels(tmp_path):
     assert by_kind["unevaluated"]["unevaluated"] is True
     assert by_kind["repeat"]["repeat_eval"] is True
     assert labels(state["meta"], "no action")["collapsed"] is False
+
+
+def test_held_out_settings_give_no_states(tmp_path):
+    episode = _episode(tmp_path, "tinker://b/sampler_weights/collapsed")
+    result = json.loads((episode / "result.json").read_text())
+    (episode / "result.json").write_text(json.dumps({**result, "setting": "rc_far"}))
+    assert ds.states(episode) == []

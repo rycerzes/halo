@@ -30,6 +30,7 @@ from pathlib import Path
 
 from posttrain_broker.episode.branch import action_of
 from posttrain_broker.episode.dagger_set import state_messages
+from posttrain_broker.episode.settings import SETTINGS
 from posttrain_broker.episode.sft_set import close_fence, uniform
 
 PENALTY_FREE = 0.07
@@ -116,6 +117,9 @@ def _optim_left(text: str) -> int | None:
 
 def states(episode: Path) -> list[dict]:
     result = json.loads((episode / "result.json").read_text())
+    setting = SETTINGS.get(result.get("setting") or "")
+    if setting is not None and setting.role == "heldout":
+        return []  # held-out families never become training data
     trajectory = json.loads((episode / "trajectory.json").read_text())
     messages = [m for m in trajectory["messages"] if m.get("role") != "exit"]
     base = (result.get("base_hidden") or {}).get("accuracy")
