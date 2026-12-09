@@ -182,7 +182,7 @@ class _Stop(Exception):
 
 def evaluate_until_preflight(tmp_path, monkeypatch, *argv):
     """Run evaluate.main up to its main preflight; return what it would check and the Modal pool it asked for."""
-    seen = {"pools": []}
+    seen = {"pools": [], "checks": [], "order": []}
 
     class FakePool:
         def __init__(self, count, key, **kwargs):
@@ -190,6 +190,7 @@ def evaluate_until_preflight(tmp_path, monkeypatch, *argv):
             self.closed = False
 
         def start(self):
+            seen["order"].append("pool")
             return [f"https://tuft-{i}.modal.run" for i in range(seen["pools"][-1]["count"])]
 
         def close(self):
@@ -202,7 +203,11 @@ def evaluate_until_preflight(tmp_path, monkeypatch, *argv):
         names = [check.step for check in checks]
         if names == ["modal"]:
             return
-        seen["checks"] = names
+        seen["checks"] += [name for name in names if name != "tuft"]
+        seen["order"] += [name for name in names if name != "tuft"]
+        if "tuft" not in names:  # the cheap checks, before any TuFT server is asked for
+            return
+        seen["order"].append("tuft")
         seen["tuft"] = [check.name for check in checks if check.step == "tuft"]
         raise _Stop
 
@@ -224,6 +229,8 @@ def test_without_a_url_tuft_starts_on_modal_with_enough_servers_and_the_sweep_co
     assert pool["key"].startswith("tml-") and os.environ["TUFT_API_KEY"] == pool["key"]
     assert seen["tuft"] == ["TuFT 0", "TuFT 1", "TuFT 2", "TuFT 3"]
     assert "gpus" not in seen["checks"] and seen["closed"]
+    assert seen["order"].index("pool") > seen["order"].index("hub")  # GPU servers only after the cheap checks pass
+    assert seen["order"][-1] == "tuft"
 
 
 def test_a_given_url_keeps_tuft_on_the_node(tmp_path, monkeypatch):

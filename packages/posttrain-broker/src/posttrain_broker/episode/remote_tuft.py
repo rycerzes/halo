@@ -7,8 +7,10 @@ Modal secret, never on a command line. Nothing here needs our Modal account: the
 vLLM image and pinned packages, with the student model baked in, and nothing is deployed or named but the app.
 
 If fewer than N servers are healthy by the provisioning timeout, the eval goes on with those that are (and says so);
-with none, it stops. Every sandbox is terminated when the pool closes, and each has its own Modal timeout, so none is
-left running on the judges' account if this process dies.
+with none, it stops. Every sandbox is terminated when the pool closes (evaluate.py turns SIGTERM into a normal exit for
+that), and each has its own Modal timeout of 3 hours, the eval's 2 plus start-up and margin, so none is left running
+long on the judges' account if this process is killed outright. No idle timeout: TuFT gets no execs, so Modal would
+count a working server as idle.
 """
 
 import base64
@@ -153,7 +155,7 @@ class RemoteTuftPool:
         *,
         gpu: str = "B200",
         timeout: float = 900,
-        sandbox_timeout: int = 4 * 3600,
+        sandbox_timeout: int = 3 * 3600,
         micro_batch: int | None = MICRO_BATCH,
         max_loras: int | None = MAX_LORAS,
         sampling_fraction: float | None = SAMPLING_FRACTION,

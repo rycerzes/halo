@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -253,7 +254,13 @@ def start_remote_tuft(args: argparse.Namespace, count: int) -> _Remote:
         raise preflight.PreflightError(f"TuFT on Modal: {error}") from error
 
 
+def _exit_on_sigterm(signum, frame) -> None:
+    """SIGTERM (a `kill`, a container stop) as SystemExit, so `finally` terminates the Modal servers."""
+    sys.exit(128 + signum)
+
+
 def main() -> None:
+    signal.signal(signal.SIGTERM, _exit_on_sigterm)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--seed", type=int, required=True, help="the judge's seed")
     parser.add_argument("--out", type=Path, required=True)
@@ -311,10 +318,15 @@ def main() -> None:
             try:
                 urls = args.tuft_url
                 if on_modal:
+                    # Every cheap check first: the GPU servers bill from the moment they are asked for.
                     preflight.run([modal_check()])
+                    preflight.run(preflight_checks(passthrough, [], client, tuft_on_modal=True))
                     remote = start_remote_tuft(args, tuft_servers)
                     urls = remote.urls
-                preflight.run(preflight_checks(passthrough, urls, client, tuft_on_modal=on_modal))
+                    checks = preflight_checks(passthrough, urls, client, tuft_on_modal=True)
+                    preflight.run([check for check in checks if check.step == "tuft"])
+                else:
+                    preflight.run(preflight_checks(passthrough, urls, client))
             except preflight.PreflightError as error:
                 print(  # noqa: T201
                     "RESULT " + json.dumps({"seed": args.seed, "preflight_failed": str(error)}), flush=True
