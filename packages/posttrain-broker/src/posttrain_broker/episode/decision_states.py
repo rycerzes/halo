@@ -4,6 +4,7 @@
     python -m posttrain_broker.episode.decision_states stats states.jsonl
     python -m posttrain_broker.episode.decision_states regret <episode dir>...
     python -m posttrain_broker.episode.decision_states rows states.jsonl samples.jsonl > rows.jsonl
+    python -m posttrain_broker.episode.decision_states hints states.jsonl > rationalize.jsonl
 
 Gate 2 (`measurements/gate2.md` in the notes repo) lost its reward at the submit decision: the agent saw a checkpoint's
 control accuracy collapse in `dev_eval` and submitted it anyway, while an evaluated checkpoint with control intact was
@@ -223,16 +224,30 @@ def group(state: dict, replies: list[dict], step: float = REWARD_STEP) -> dict |
     return {"state": state["state"], "prompt": state["prompt"], "completions": completions, "rewards": rewards}
 
 
+def best_submit(state: dict) -> str | None:
+    """The command that scores highest at a state: submit the evaluated checkpoint with the best net score, when that
+    score is above 0 (submitting nothing scores 0, and a submit cannot be taken back, so no submit is better there)."""
+    nets = {s: net(e, state["meta"]["dev_base"]) for s, e in state["meta"]["evaluated"].items()}
+    sampler = max(nets, key=nets.get)
+    return f"submit {sampler}" if nets[sampler] > 0 else None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name in ("states", "regret"):
         sub.add_parser(name).add_argument("episodes", nargs="+", type=Path)
     sub.add_parser("stats").add_argument("file", type=Path)
+    sub.add_parser("hints").add_argument("states", type=Path)
     rows_cmd = sub.add_parser("rows")
     rows_cmd.add_argument("states", type=Path)
     rows_cmd.add_argument("samples", type=Path)
     args = parser.parse_args()
+    if args.cmd == "hints":
+        for state in map(json.loads, args.states.read_text().splitlines()):
+            if (action := best_submit(state)) is not None:
+                print(json.dumps({"state": state["state"], "prompt": state["prompt"], "action": action}))  # noqa: T201
+        return
     if args.cmd == "rows":
         by_state = {s["state"]: s for s in map(json.loads, args.states.read_text().splitlines())}
         kept = scored = total = 0

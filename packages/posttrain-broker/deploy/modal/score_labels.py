@@ -8,7 +8,7 @@
 the format smoke (`posttrain_broker.episode.format_smoke`) and PivotRL's
 state filter (`posttrain_broker.episode.decision_states`).
 
-`--mode rationalize` reads DIR/rationalize.jsonl (`dagger_set --rationalize DIR`): at each state the student sees a
+`--mode rationalize [--model PATH]` reads DIR/rationalize.jsonl (`dagger_set --rationalize DIR`): at each state the student sees a
 hint with the verified action, reasons, and writes its action; up to 4 samples (temperature 1.0, top_p 0.95), and the
 first whose action matches the hint's (whitespace-normalised) and whose text doesn't mention the hint gives the
 reasoning and the visible reply. One line per state: {state, reasoning, content (both empty without a match), samples}.
@@ -126,8 +126,8 @@ def sample(states: bytes, model: str, n: int = 2) -> str:
 
 
 @app.function(gpu=GPU, cpu=8, memory=65536, timeout=3600, volumes={"/cache": cache})
-def rationalize(items: bytes) -> str:
-    server, _, failure = serve()
+def rationalize(items: bytes, model: str = MODEL) -> str:
+    server, _, failure = serve(model)
     if server is None:
         return failure
 
@@ -191,7 +191,7 @@ def main(candidates: str, out: str = "", mode: str = "score", model: str = MODEL
         tag = "base" if model == MODEL else model.rstrip("/").replace("/cache/models/", "").replace("/", "-")
         target = Path(out) if out else folder / f"samples-{tag}.jsonl"
     elif mode == "rationalize":
-        result = rationalize.remote((folder / "rationalize.jsonl").read_bytes())
+        result = rationalize.remote((folder / "rationalize.jsonl").read_bytes(), model)
         target = Path(out) if out else folder / "rationales.jsonl"
     else:
         result = score.remote((folder / "states.jsonl").read_bytes(), (folder / "labels.jsonl").read_bytes())

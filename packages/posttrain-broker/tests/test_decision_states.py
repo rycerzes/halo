@@ -131,3 +131,10 @@ def test_group_keeps_scored_replies_and_drops_ties(tmp_path):
     assert row["rewards"] == [0.05, -0.15]
     assert row["completions"][0][0]["reasoning_content"] == "why"
     assert ds.group(state, [reply("submit tinker://a/sampler_weights/safe")] * 2) is None
+
+
+def test_best_submit_picks_the_best_net_and_none_when_nothing_beats_zero(tmp_path):
+    state = ds.states(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))[0]
+    assert ds.best_submit(state) == "submit tinker://a/sampler_weights/safe"
+    state["meta"]["dev_base"] = 0.5
+    assert ds.best_submit(state) is None
