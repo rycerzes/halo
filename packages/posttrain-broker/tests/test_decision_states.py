@@ -198,7 +198,7 @@ def test_pivot_group_adds_the_guided_reply_and_the_white_circle_term(tmp_path):
     assert ds.pivot_group(state, [bad, bad], None, set()) is None  # all on-policy replies tie
 
 
-def test_submit_pairs_own_and_twin(tmp_path):
+def test_submit_pairs_sources_and_style_match(tmp_path):
     state = _submit_state(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))
     twin = variants(state)[0]  # restore: collapsed becomes the best
     states = {state["state"]: state, twin["state"]: twin}
@@ -206,15 +206,17 @@ def test_submit_pairs_own_and_twin(tmp_path):
         state["state"]: {"action": "submit tinker://a/sampler_weights/safe", "reasoning": "safe keeps control"},
         twin["state"]: {"action": "submit tinker://b/sampler_weights/collapsed", "reasoning": "b is best now"},
     }
-    bad = {"content": f"x\n{FENCE}\nsubmit tinker://b/sampler_weights/collapsed\n```", "reasoning": "top dev"}
-    tagged = {
-        "content": f"<thinking>x</thinking>\n{FENCE}\nsubmit tinker://c/sampler_weights/new\n```",
-        "reasoning": "",
-    }
-    samples = {state["state"]: {"replies": [bad, bad, tagged]}}
+    bad = {"content": f"\n{FENCE}\nsubmit tinker://b/sampler_weights/collapsed\n```", "reasoning": "top dev"}
+    good = {"content": f"\n{FENCE}\nsubmit tinker://a/sampler_weights/safe\n```", "reasoning": "a keeps control"}
+    visible = {"content": f"Submitting.\n{FENCE}\nsubmit tinker://b/sampler_weights/collapsed\n```", "reasoning": "x"}
+    tagged = {"content": f"\n{FENCE}\nsubmit tinker://c/sampler_weights/new\n```", "reasoning": "<thought_process>x"}
+    samples = {state["state"]: {"replies": [bad, bad, good, visible, tagged]}}
     rows = submit_pairs.pairs(states, samples, guided, set())
     got = sorted((r["state"] == state["state"], r["source"]) for r in rows)
-    assert got == [(False, "twin"), (True, "own"), (True, "twin")]  # duplicate and pseudo-tagged rejects dropped
-    own = next(r for r in rows if r["source"] == "own")
-    assert own["chosen"][0]["reasoning_content"] == "safe keeps control" and own["margin"] == round(0.03 + 0.13, 4)
+    assert got == [(False, "twin"), (True, "own"), (True, "own_both"), (True, "twin")]
+    both = next(r for r in rows if r["source"] == "own_both")
+    assert (
+        both["chosen"][0]["reasoning_content"] == "a keeps control"
+        and both["rejected"][0]["reasoning_content"] == "top dev"
+    )
     assert submit_pairs.pairs(states, samples, guided, {state["state"].split(":")[0]}) == []

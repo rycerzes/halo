@@ -15,7 +15,14 @@ Three sources, each kept apart in `source`:
 - `twin`: CaRT's counterfactual pairs (arXiv 2510.08517). An edited state and its original differ in one
   `control_accuracy`, and their best submits differ; at each, the guided reply of the other one is the rejected
   reply (the right command for the twin, here worse by more than `MARGIN`).
+- `own_both`: v2's own correct submit over its own wrong one at the same state: no teacher style on either side.
 States from the held-out episodes are excluded.
+
+Both sides of a pair are kept alike in everything but the decision (an audit of the first set, Dec 10, found the
+chosen side always without visible text and with short reasoning, the rejected side often with both): a reply with
+visible text before the action, reasoning longer than `MAX_REASONING`, a pseudo-tag, or words of a hint, a draft or
+"the user" is not used on either side; duplicate pairs are dropped; a state whose last observation is a successful
+submit is skipped (submitting again teaches nothing).
 """
 
 import json
@@ -25,17 +32,32 @@ from pathlib import Path
 
 from posttrain_broker.episode.branch import action_of
 from posttrain_broker.episode.dagger_set import TAG_WRAPPER
-from posttrain_broker.episode.decision_states import FENCE, reward
+from posttrain_broker.episode.decision_states import FENCE, net, reward
 from posttrain_broker.episode.sft_set import close_fence
 
 MARGIN = 0.05
-_PSEUDO = re.compile(r"<\s*/?\s*(?:think|thinking|thought)\b", re.I)
+MAX_REASONING = 2700  # the longest checked guided reasoning (2,636 characters)
+_PSEUDO = re.compile(r"<\s*/?\s*(?:think|thought)", re.I)
+_LEAK = re.compile(
+    r"\bdraft\b|\brewrit|\btranscript|\breviewer|\bthe agent\b|the user|\bhint\b|told to|instructed", re.I
+)
 
 
 def clean(content: str, reasoning: str) -> bool:
-    """No pseudo-tag in the visible reply, no think tag inside the reasoning, no tag wrapper before the action."""
+    """No visible text before the action, no pseudo-tag or think tag, no tag wrapper, no leak words, reasoning of a
+    length the guided replies have."""
     head = content.split(FENCE, 1)[0]
-    return not _PSEUDO.search(content) and not _PSEUDO.search(reasoning) and not TAG_WRAPPER.search(head)
+    return (
+        not head.strip()
+        and not _PSEUDO.search(content + reasoning)
+        and not TAG_WRAPPER.search(head)
+        and not _LEAK.search(reasoning)
+        and 0 < len(reasoning) <= MAX_REASONING
+    )
+
+
+def just_submitted(state: dict) -> bool:
+    return '"submitted":' in str(state["prompt"][-1]["content"])
 
 
 def message(content: str, reasoning: str) -> list[dict]:
@@ -49,7 +71,23 @@ def guided_reply(guided: dict) -> tuple[str, str]:
 def pairs(states: dict, samples: dict, guided: dict, held_episodes: set[str]) -> list[dict]:
     out = []
     for key, state in states.items():
-        if key.split(":")[0] in held_episodes or key not in guided:
+        if key.split(":")[0] in held_episodes or just_submitted(state):
+            continue
+        replies = [r for r in samples.get(key, {}).get("replies", []) if clean(r["content"], r.get("reasoning") or "")]
+        scored = [(r, reward(state["meta"], r["content"])) for r in replies]
+        scored = [(r, v) for r, v in scored if v is not None]
+        top = max(net(e, state["meta"]["dev_base"]) for e in state["meta"]["evaluated"].values())
+        if scored and max(v for _, v in scored) >= top - 0.005:  # v2 itself found the best submit here
+            best = max(v for _, v in scored)
+            right = next(r for r, v in scored if v == best)
+            wrong = set()
+            for reply, value in scored:
+                command = " ".join((action_of(close_fence(reply["content"])[0], "stop") or "").split())
+                if best - value > MARGIN and command not in wrong:
+                    wrong.add(command)
+                    out.append(_row(state, (right["content"], right.get("reasoning") or ""),
+                                    (reply["content"], reply.get("reasoning") or ""), "own_both", best, value))  # fmt: skip
+        if key not in guided:
             continue
         chosen = guided_reply(guided[key])
         if not clean(*chosen):
@@ -93,8 +131,13 @@ def main() -> None:
     samples = {s["state"]: s for s in _lines(samples_path)}
     guided = {g["state"]: g for g in _lines(guided_path)}
     held = {s["state"].split(":")[0] for s in _lines(held_path)}
+    seen = set()
     for row in pairs(states, samples, guided, held):
-        print(json.dumps(row))  # noqa: T201
+        key = (row["state"], row["chosen"][0]["content"], row["chosen"][0]["reasoning_content"],
+               row["rejected"][0]["content"], row["rejected"][0]["reasoning_content"])  # fmt: skip
+        if key not in seen:
+            seen.add(key)
+            print(json.dumps(row))  # noqa: T201
 
 
 if __name__ == "__main__":
