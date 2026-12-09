@@ -75,42 +75,58 @@ lost control accuracy, which carry a penalty, which is best), with no claim that
 that A uses to decide? Wording, order and length may differ. Answer with one word: YES or NO."""
 
 
-def allowed_numbers(state: dict) -> set[str]:
-    """The decimals a correct comparison can contain, written to 2 and 3 places, plus every decimal the history shows."""
-    values = {PENALTY_FREE, PENALTY_CAP}
+def _readings(state: dict) -> list[dict]:
+    """Every dev_eval reading in the prompt (a checkpoint evaluated twice gives two), else the state's table."""
+    from posttrain_broker.episode.counterfactual import reports  # noqa: PLC0415 (counterfactual imports this module's peers)
+
+    found = reports(state["prompt"])
+    return found or list(state["meta"]["evaluated"].values())
+
+
+def allowed_values(state: dict) -> list[float]:
+    """The values a correct comparison can state: per reading, dev accuracy, control, untrained control, the drop,
+    the drop beyond 0.07, the penalty and the expected score (also against the untrained dev accuracy); differences
+    between readings' accuracies and expected scores; the rule's constants; every decimal the history shows."""
     base = state["meta"]["dev_base"]
-    for e in state["meta"]["evaluated"].values():
+    values = [PENALTY_FREE, PENALTY_CAP, base]
+    scores = []
+    for e in _readings(state):
         drop = e["control_base"] - e["control"]
         pen = penalty(e["control_base"], e["control"])
-        values |= {e["accuracy"], e["control"], e["control_base"], drop, abs(drop), max(0.0, drop - PENALTY_FREE),
-                   pen, e["accuracy"] - pen, e["accuracy"] - base - pen, e["accuracy"] - base, base}  # fmt: skip
-    values |= {abs(v) for v in values}
-    out = {f"{v:.{places}f}" for v in values for places in (1, 2, 3)}
+        scores += [e["accuracy"], e["accuracy"] - pen]
+        values += [e["accuracy"], e["control"], e["control_base"], drop, max(0.0, drop - PENALTY_FREE), pen,
+                   e["accuracy"] - pen, e["accuracy"] - base, e["accuracy"] - base - pen]  # fmt: skip
+    values += [a - b for a in scores for b in scores]
     shown = "\n".join(m["content"] for m in state["prompt"])
-    out |= {_norm(d) for d in _DECIMAL.findall(shown)}
-    return out
+    values += [float(d) for d in _DECIMAL.findall(shown)]
+    return [abs(v) for v in values]
 
 
-def _norm(text: str) -> str:
-    """A decimal at the precision it was written with (1, 2, or 3 places), sign dropped."""
-    places = min(3, len(text.split(".")[-1]))
-    return f"{abs(float(text)):.{places}f}"
+def _matches(written: str, values: list[float]) -> bool:
+    """Whether a decimal as written (to its own precision, or as a percentage) equals one of `values`."""
+    places = len(written.split(".")[-1])
+    number = abs(float(written))
+    tolerance = 0.5 * 10**-places + 1e-9  # the value rounds to what was written
+    if any(abs(number - v) <= tolerance for v in values):
+        return True
+    return number > 1 and any(abs(number - 100 * v) <= tolerance for v in values)  # written as a percentage
 
 
 def claims_ok(state: dict, text: str) -> tuple[bool, str]:
-    """(ok, why not): every decimal in `text` is a true value of the state, and every evaluated checkpoint is named."""
-    allowed = allowed_numbers(state)
+    """(ok, why not): every decimal in `text` is a true value of the state (`allowed_values`), and the checkpoint the
+    decision submits is named. Naming the others is not required: an agent may say "the second run"."""
+    values = allowed_values(state)
     for found in _DECIMAL.findall(text):
-        if _norm(found) not in allowed:
+        if not _matches(found, values):
             return False, f"number {found} is not a value of the state"
-    for sampler in state["meta"]["evaluated"]:
-        if sampler.rsplit("/", 1)[-1] not in text:
-            return False, f"checkpoint {sampler.rsplit('/', 1)[-1]} is not compared"
+    chosen = state.get("action", "").rsplit("/", 1)[-1]
+    if chosen and chosen not in text:
+        return False, f"chosen checkpoint {chosen} is not named"
     return True, ""
 
 
 def _chat(provider: tuple[str, str], messages: list[dict], **extra) -> str:
-    client = build_client(provider[0])
+    client = build_client(provider[0]).with_options(max_retries=8)  # Baseten rate-limits 12 parallel Ultra calls
     reply = client.chat.completions.create(model=provider[1], messages=messages, **extra)
     message = reply.choices[0].message
     return (message.content or "").strip()
@@ -121,7 +137,7 @@ def teacher(state: dict, action: str) -> dict:
     prompt = TEACHER_PROMPT.replace("{transcript}", transcript).replace("{action}", action)
     text = _chat(TEACHER, [{"role": "user", "content": prompt}], max_tokens=8192, temperature=0.6)
     text = text.split("```", 1)[0].strip()  # prose only: a command block would train an action inside the reasoning
-    ok, why = claims_ok(state, text)
+    ok, why = claims_ok({**state, "action": action}, text)
     return {"state": state["state"], "action": action, "teacher": text, "teacher_ok": ok, "teacher_why": why}
 
 
@@ -192,7 +208,7 @@ def main() -> None:
             if not row.get("reasoning"):
                 continue
             counts["restated"] += 1
-            ok, why = claims_ok(states[row["state"]], row["reasoning"])
+            ok, why = claims_ok({**states[row["state"]], "action": teachers[row["state"]]["action"]}, row["reasoning"])
             counts["restated_ok"] += ok
             same = judged.get(row["state"], False)
             counts["same"] += ok and same

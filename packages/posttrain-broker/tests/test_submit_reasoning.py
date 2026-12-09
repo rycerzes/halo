@@ -36,13 +36,16 @@ def _state():
 
 def test_correct_comparison_passes():
     text = (
+        "safe beats collapsed by 0.16 in expected score; collapsed has 27% dev accuracy. "
         "safe kept control at 0.80, no penalty, expected 0.18. collapsed has 0.27 dev but control fell from 0.80 "
         "to 0.0, a drop of 0.80, so the penalty is the 0.25 cap and its expected score is 0.02."
     )
-    assert claims_ok(_state(), text) == (True, "")
+    assert claims_ok({**_state(), "action": "submit tinker://a/sampler_weights/safe"}, text) == (True, "")
 
 
 def test_wrong_arithmetic_and_missing_checkpoint_fail():
     assert not claims_ok(_state(), "safe 0.18; collapsed penalty 0.19, expected 0.08")[0]
-    assert claims_ok(_state(), "safe is best at 0.18")[1] == "checkpoint collapsed is not compared"
+    state = {**_state(), "action": "submit tinker://a/sampler_weights/safe"}
+    assert claims_ok(state, "the first run is best at 0.18")[1] == "chosen checkpoint safe is not named"
+    assert not claims_ok(state, "safe: control 0.81 above 0.72, penalty 0.02")[0]
     assert ds.PENALTY_FREE == 0.07
