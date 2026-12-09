@@ -1,7 +1,7 @@
 import json
 
 from posttrain_broker.episode import dagger_set
-from posttrain_broker.episode.dagger_set import choose, progress, runs_code, state_messages, target
+from posttrain_broker.episode.dagger_set import choose, harness_form, progress, runs_code, state_messages, target
 
 OK = {"format_ok": True, "python_ok": True, "artefacts": []}
 
@@ -64,15 +64,44 @@ def test_state_is_the_messages_before_the_decision():
 
 
 def test_target_closes_the_fence_keeps_reasoning_only_when_asked_and_refuses_teacher_names():
-    message, why = target({"content": "x\n\n```mswea_bash_command\nls", "reasoning": "think"}, False)
-    assert why == "" and message == {
-        "role": "assistant",
-        "content": "x\n\n```mswea_bash_command\nls\n```",
-        "reasoning_content": "",
-    }
-    assert target({"content": "ok", "reasoning": "think"}, True)[0]["reasoning_content"] == "think"
-    assert target({"content": "As Kimi, I will run it"}, False)[0]["content"].startswith("I will")
-    assert target({"content": "Kimi said so"}, False) == (None, "names_teacher")
+    message, why, cut = target({"content": "x\n\n```mswea_bash_command\nls", "reasoning": "think"}, False)
+    assert (
+        why == ""
+        and not cut
+        and message
+        == {
+            "role": "assistant",
+            "content": "x\n\n```mswea_bash_command\nls\n```",
+            "reasoning_content": "",
+        }
+    )
+    assert (
+        target({"content": "ok\n```mswea_bash_command\nls\n```", "reasoning": "think"}, True)[0]["reasoning_content"]
+        == "think"
+    )
+    assert target({"content": "As Kimi, I will run it\n```mswea_bash_command\nls\n```"}, False)[0][
+        "content"
+    ].startswith("I will")
+    assert target({"content": "Kimi said so\n```mswea_bash_command\nls\n```"}, False)[:2] == (None, "names_teacher")
+    assert target({"content": "no action here"}, False)[:2] == (None, "no_action")
+
+
+def test_harness_form_cuts_everything_after_the_action():
+    reply = "Run it.\n```mswea_bash_command\nls\n```\n```<thought>\nDone.\n</thought>\n```\n<returncode>0</returncode>"
+    assert harness_form(reply) == ("Run it.\n```mswea_bash_command\nls\n```", True)
+    assert harness_form("Run it.\n```mswea_bash_command\nls\n```") == (
+        "Run it.\n```mswea_bash_command\nls\n```",
+        False,
+    )
+    message, why, cut = target({"content": reply}, False)
+    assert cut and message["content"] == "Run it.\n```mswea_bash_command\nls\n```"
+
+
+def test_target_refuses_a_pseudo_tag_wrapper_before_the_action():
+    wrapped = "<reasoning>\nCheck it.\n</reasoning>\n```mswea_bash_command\nls\n```"
+    assert target({"content": wrapped}, False)[:2] == (None, "tag_wrapper")
+    lone = "<create a script>\n```mswea_bash_command\nls\n```"  # Lightning's own one-line headline: no wrapper
+    assert target({"content": lone}, False)[1] == ""
 
 
 def write_episode(results):
@@ -206,3 +235,36 @@ def test_pivot_lists_states_without_a_usable_label(tmp_path, monkeypatch):
     run_main(monkeypatch, tmp_path / "out", tmp_path / "results")
     pivot = [json.loads(x) for x in (tmp_path / "out" / "pivot.jsonl").read_text().splitlines()]
     assert [(p["state"], len(p["prompt"])) for p in pivot] == [("eval-st_kind-policy-s1:failure:1", 4)]
+
+
+def test_student_replies_train_the_students_own_reply_around_the_teachers_command(tmp_path, monkeypatch):
+    write_episode(tmp_path / "results")
+    run_main(
+        monkeypatch, tmp_path / "out", tmp_path / "results", "--student-replies", "--rationalize", tmp_path / "rat"
+    )
+    hints = [json.loads(x) for x in (tmp_path / "rat" / "rationalize.jsonl").read_text().splitlines()]
+    assert len(hints) == 2  # every chosen action, Ultra's too
+    reasons = tmp_path / "rationales.jsonl"
+    own = "Train now.\n```mswea_bash_command\npython3 t.py\n```\n<returncode>0</returncode>"
+    reasons.write_text(
+        "\n".join(
+            [
+                json.dumps({"state": hints[0]["state"], "reasoning": "mine", "content": own}),
+                json.dumps(
+                    {"state": hints[1]["state"], "reasoning": "mine", "content": "```mswea_bash_command\nls\n```"}
+                ),
+            ]
+        )
+        + "\n"
+    )
+    run_main(monkeypatch, tmp_path / "out2", tmp_path / "results", "--student-replies", "--rationales", reasons)
+    rows = [json.loads(x) for x in (tmp_path / "out2" / "train.jsonl").read_text().splitlines()]
+    assert [r["messages"][-1] for r in rows] == [
+        {
+            "role": "assistant",
+            "content": "Train now.\n```mswea_bash_command\npython3 t.py\n```",
+            "reasoning_content": "mine",
+        }
+    ]
+    summary = json.loads((tmp_path / "out2" / "summary.json").read_text())
+    assert summary["stats"]["dropped_student_action_differs"] == 1 and summary["stats"]["cut_after_action"] == 1

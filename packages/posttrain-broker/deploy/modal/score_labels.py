@@ -5,8 +5,8 @@
 
 `--mode rationalize` reads DIR/rationalize.jsonl (`dagger_set --rationalize DIR`): at each state the student sees a
 hint with the verified action, reasons, and writes its action; up to 4 samples (temperature 1.0, top_p 0.95), and the
-first whose action matches the hint's (whitespace-normalised) gives the reasoning. One line per state:
-{state, reasoning (empty without a match), samples}.
+first whose action matches the hint's (whitespace-normalised) and whose text doesn't mention the hint gives the
+reasoning and the visible reply. One line per state: {state, reasoning, content (both empty without a match), samples}.
 
 DIR holds `states.jsonl` and `labels.jsonl` (`dagger_set --candidates DIR`). Writes one JSON line per label: the
 student's mean NLL per token of the label's visible content at its state (`label_probe.score`), for
@@ -104,16 +104,18 @@ def rationalize(items: bytes) -> str:
             headers={"Content-Type": "application/json"},
         )
         choices = json.load(urllib.request.urlopen(request, timeout=1800))["choices"]
-        reasoning = ""
+        reasoning, content = "", ""
         for choice in choices:
             message = choice["message"]
             found = ACTION.findall(message.get("content") or "")
             if len(found) == 1 and found[0].split() == item["action"].split():
                 candidate = message.get("reasoning_content") or message.get("reasoning") or ""
-                if candidate and not LEAK.search(candidate):
-                    reasoning = candidate
+                if candidate and not LEAK.search(candidate + (message.get("content") or "")):
+                    reasoning, content = candidate, message.get("content") or ""
                     break
-        return json.dumps({"state": item["state"], "reasoning": reasoning, "samples": len(choices)})
+        return json.dumps(
+            {"state": item["state"], "reasoning": reasoning, "content": content, "samples": len(choices)}
+        )
 
     with ThreadPoolExecutor(max_workers=16) as pool:
         out = list(pool.map(one, items.decode().splitlines()))

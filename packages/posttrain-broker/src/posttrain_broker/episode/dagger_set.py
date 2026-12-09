@@ -31,7 +31,13 @@ before training costs more of the clock); then the lower mean NLL per token the 
 content (`--nll`); then the `--prefer`red teacher (default ultra: Lightning finds its replies more likely,
 `measurements/label-probe.md` in the notes repo). Return code 0 alone is not progress (`ls` succeeds).
 
-The trained target is the chosen teacher's first reply: its visible text and action, its action block closed and the
+`--student-replies` (gate 1's lesson, `measurements/gate1.md`): every chosen action is rationalized, and the trained
+reply is the student's own, its reasoning and its visible text, around the teacher's verified command (dropped when
+the student's command differs or its text mentions the hint). Every target is cut to what the harness reads (text,
+then the action block, nothing after) and refused when the text before the action is a pseudo-tag wrapper
+(`<reasoning>...</reasoning>`).
+
+Otherwise the trained target is the chosen teacher's first reply: its visible text and action, its action block closed and the
 teacher's name rewritten as in `sft_set.py`. Its reasoning: a teacher in `--keep-reasoning` (default ultra, the
 student's own family) keeps its reasoning; for any other teacher the row is dropped (`--other-reasoning drop`, the
 default) or kept with empty reasoning (`empty`). Lightning is a reasoning model and its template renders empty
@@ -53,6 +59,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from posttrain_broker.episode.branch import action_of
 from posttrain_broker.episode.history import visible_history
 from posttrain_broker.episode.rows import _clean
 from posttrain_broker.episode.settings import SETTINGS
@@ -107,14 +114,36 @@ def state_messages(trajectory: dict, turn: int) -> list[dict]:
     return [_clean(m) for m in visible_history(messages[:end], history_chars)]
 
 
-def target(step: dict, keep_reasoning: bool) -> tuple[dict | None, str]:
-    """(the trained assistant message, "" or why it was refused)."""
-    content, _ = close_fence(step.get("content") or "")
+FENCE = "```mswea_bash_command"
+TAG_WRAPPER = re.compile(r"<([a-zA-Z_][\w-]*)>.*?</\1>", re.S)
+
+
+def harness_form(content: str) -> tuple[str | None, bool]:
+    """(the reply as the harness reads it: the text before the action, then the action block, nothing after; whether
+    anything after the block was cut). None when the reply holds no single action. Text after the action taught
+    gate 1's model to write on after its command, including the output it expected (`measurements/gate1.md`)."""
+    content, _ = close_fence(content)
+    command = action_of(content, "stop")
+    if command is None:
+        return None, False
+    head = content[: content.index(FENCE)]
+    rebuilt = f"{head}{FENCE}\n{command}\n```"
+    tail = content[content.index(FENCE) :].split("\n```", 1)[1] if "\n```" in content[content.index(FENCE) :] else ""
+    return rebuilt, bool(tail.strip())
+
+
+def target(step: dict, keep_reasoning: bool) -> tuple[dict | None, str, bool]:
+    """(the trained assistant message, "" or why it was refused, whether text after the action was cut)."""
+    content, cut = harness_form(step.get("content") or "")
+    if content is None:
+        return None, "no_action", False
+    if TAG_WRAPPER.search(content[: content.index(FENCE)]):
+        return None, "tag_wrapper", cut
     content, _ = first_person(content)
     thought = first_person(step.get("reasoning") or "")[0] if keep_reasoning else ""
     if NAMES_TEACHER.search(content + thought) or OTHER_NAMES.search(content + thought):
-        return None, "names_teacher"
-    return {"role": "assistant", "content": content, "reasoning_content": thought}, ""
+        return None, "names_teacher", cut
+    return {"role": "assistant", "content": content, "reasoning_content": thought}, "", cut
 
 
 def state_id(episode: str, point: dict) -> str:
@@ -158,6 +187,12 @@ def main() -> None:
     parser.add_argument("--other-reasoning", choices=("drop", "empty", "rationalize"), default="drop")
     parser.add_argument("--rationalize", type=Path, default=None, help="write the hint prompts for rationalization")
     parser.add_argument("--rationales", type=Path, default=None, help="`score_labels --mode rationalize` output")
+    parser.add_argument(
+        "--student-replies",
+        action="store_true",
+        help="every chosen action is rationalized: the trained reply is the student's own (reasoning and text) "
+        "around the teacher's verified command",
+    )
     parser.add_argument("--candidates", type=Path, default=None, help="write usable labels for `label_probe score`")
     parser.add_argument("--nll", type=Path, default=None, help="`label_probe score` output for those candidates")
     parser.add_argument("--test-fraction", type=float, default=0.05)
@@ -174,13 +209,14 @@ def main() -> None:
             if line.startswith("{"):
                 score = json.loads(line)
                 nll.setdefault(score["state"], {})[score["teacher"]] = score["content_nll"]
-    rationales: dict[str, str] = {}
+    rationales: dict[str, dict] = {}
     if args.rationales:
         for line in args.rationales.read_text().splitlines():
             # a rationale that mentions the hint isn't trained
             item = json.loads(line) if line.startswith("{") else {}
-            if item.get("reasoning") and not HINT_LEAK.search(item["reasoning"]):
-                rationales[item["state"]] = item["reasoning"]
+            text = (item.get("reasoning") or "") + (item.get("content") or "")
+            if item.get("reasoning") and not HINT_LEAK.search(text):
+                rationales[item["state"]] = item
     hints = None
     if args.rationalize:
         args.rationalize.mkdir(parents=True, exist_ok=True)
@@ -191,6 +227,7 @@ def main() -> None:
         candidates = {n: (args.candidates / f"{n}.jsonl").open("w") for n in ("states", "labels")}
     args.out.mkdir(parents=True, exist_ok=True)
     stats, by_teacher, pairs = Counter(), Counter(), Counter()
+    reasoning_chars: list[int] = []
     files = {name: (args.out / f"{name}.jsonl").open("w") for name in ("labels", "train", "test", "pivot")}
     for results in args.results:
         for episode in sorted(p for p in results.iterdir() if (p / "branches.jsonl").exists()):
@@ -249,11 +286,11 @@ def main() -> None:
                 if point["point"] == "late" and not args.include_late:
                     stats["skipped_late"] += 1
                     continue
-                if chosen not in keep and args.other_reasoning == "drop":
+                if not args.student_replies and chosen not in keep and args.other_reasoning == "drop":
                     stats[f"dropped_reasoning_policy/{chosen}"] += 1
                     continue
                 first = point["rolls"][chosen][0]
-                if chosen not in keep and args.other_reasoning == "rationalize":
+                if args.student_replies or (chosen not in keep and args.other_reasoning == "rationalize"):
                     if hints is not None:
                         prompt = [*map(uniform, state_messages(trajectory, point["turn"]))]
                         hints.write(json.dumps({"state": sid, "prompt": prompt, "action": first["action"]}) + "\n")
@@ -261,9 +298,18 @@ def main() -> None:
                     if sid not in rationales:
                         stats[f"dropped_no_rationale/{chosen}"] += 1
                         continue
-                    first = {**first, "reasoning": rationales[sid]}
+                    mine = rationales[sid]
+                    first = {**first, "reasoning": mine["reasoning"]}
+                    if args.student_replies and mine.get("content"):
+                        own = action_of(close_fence(mine["content"])[0], "stop")
+                        if own is None or own.split() != (first.get("action") or "").split():
+                            stats["dropped_student_action_differs"] += 1
+                            continue
+                        first["content"] = mine["content"]
                     stats["rows_rationalized"] += 1
-                message, refused = target(first, chosen in keep or args.other_reasoning == "rationalize")
+                keep_thought = chosen in keep or args.student_replies or args.other_reasoning == "rationalize"
+                message, refused, cut = target(first, keep_thought)
+                stats["cut_after_action"] += cut
                 if message is None:
                     stats[f"dropped_{refused}"] += 1
                     continue
@@ -286,6 +332,7 @@ def main() -> None:
                 stats[f"rows_by_teacher/{chosen}"] += 1
                 stats[f"rows_by_setting/{setting}"] += 1
                 stats["rows_empty_reasoning"] += not message["reasoning_content"]
+                reasoning_chars.append(len(message["reasoning_content"]))
     for handle in [*files.values(), *(candidates or {}).values(), *([hints] if hints else [])]:
         handle.close()
     rows = stats["rows/train"] + stats["rows/test"]
@@ -294,6 +341,7 @@ def main() -> None:
         "levels": dict(sorted(by_teacher.items())),
         "pairs": dict(pairs),
         "empty_reasoning_share": round(stats["rows_empty_reasoning"] / rows, 3) if rows else None,
+        "reasoning_chars_median": sorted(reasoning_chars)[len(reasoning_chars) // 2] if reasoning_chars else None,
     }
     (args.out / "summary.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps(summary))  # noqa: T201
