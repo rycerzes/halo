@@ -136,7 +136,8 @@ def test_adapter_sync_is_validated_for_inkling2_and_nemotron_h_on_vllm_alone():
     for config in (
         SimpleNamespace(model_type="inkling2", num_experts=384),
         SimpleNamespace(model_type="inkling2_text", num_experts=384),
-        SimpleNamespace(model_type="nemotron_h", n_routed_experts=128),
+        # transformers' NemotronHConfig reads n_routed_experts as num_local_experts.
+        SimpleNamespace(model_type="nemotron_h", num_local_experts=128),
     ):
         assert serves_family_as_adapter(config, "vllm") and not serves_family_as_adapter(config, "sglang")
         reject_unsyncable_config(config, "vllm", adapter_sync=True)
