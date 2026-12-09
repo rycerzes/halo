@@ -42,7 +42,8 @@ advantage_method: z_norm              # rewards are rounded to 0.05, so near-tie
 drop_degenerate_groups: true
 policy_gradient_formulation: reinforce  # -(log pi * A): the off-policy guided reply gets gradient at low probability
 loss_type: grpo                       # completions run from about 500 to 6,000 tokens; each counts alike
-initial_min_log_prob: -0.5
+min_log_prob: -3.0                    # constant: a ramp from -0.5 clamped half the negative tokens in another
+                                      #   Lightning run (Rooster-Cogburn77), and some of our negatives average below -0.5
 use_chunked_grpo_logprobs: true
 
 # --- Training ---
