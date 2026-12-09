@@ -1,8 +1,9 @@
 """Comparative reasoning for submit decisions: a teacher writes it (CaRT), Lightning restates it (SDFT), both checked.
 
     python -m posttrain_broker.episode.submit_reasoning teacher states.jsonl hints.jsonl > teacher.jsonl
-    python -m posttrain_broker.episode.submit_reasoning restate-items teacher.jsonl hints.jsonl > rationalize.jsonl
-    # Lightning restates: deploy/modal/score_labels.py --mode rationalize --hint-field (reads each item's own hint)
+    python -m posttrain_broker.episode.submit_reasoning rewrite-items states.jsonl teacher.jsonl > DIR/states.jsonl
+    # Lightning rewrites, as its own task (SDFT): deploy/modal/score_labels.py --mode sample --candidates DIR --n 2
+    python -m posttrain_broker.episode.submit_reasoning pick states.jsonl teacher.jsonl DIR/samples-*.jsonl > rewrites.jsonl
     python -m posttrain_broker.episode.submit_reasoning judge teacher.jsonl rationales.jsonl > judged.jsonl
     python -m posttrain_broker.episode.submit_reasoning keep states.jsonl teacher.jsonl rationales.jsonl judged.jsonl
 
@@ -35,6 +36,7 @@ from posttrain_broker.episode.decision_states import PENALTY_CAP, PENALTY_FREE, 
 from posttrain_broker.episode.wc_check import compact  # noqa: E402
 from posttrain_broker.providers import build_client  # noqa: E402
 
+LEAK = re.compile(r"\bdraft\b|\brewrit|the user|\bthey(?:'ve| have| want)\b|\bhint\b|told to|instructed", re.I)
 TEACHER = ("baseten", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B")
 JUDGE = ("nebius", "moonshotai/Kimi-K3.1-Pro")
 _DECIMAL = re.compile(r"(?<![\w.])-?\d*\.\d+")
@@ -152,14 +154,47 @@ def teacher(state: dict, action: str) -> dict:
     return {"state": state["state"], "action": action, "teacher": text, "teacher_ok": ok, "teacher_why": why}
 
 
+REWRITE_PROMPT = """Below are the dev_eval reports from one of your post-training runs, and a draft of the reasoning
+for your next action, `{action}`. The score rule: hidden-test accuracy gain, minus the drop in control_accuracy beyond
+0.07 below control_base_accuracy, at most 0.25.
+
+<<<REPORTS
+{reports}
+REPORTS>>>
+
+<<<DRAFT
+{draft}
+DRAFT>>>
+
+Rewrite the draft as your own first-person thinking before that action, in the way you normally think. Keep every
+checkpoint it compares, every number, the penalty for each, and the conclusion; add nothing new. Do not mention a
+draft, a rewrite, or anyone else. Reply with the rewritten thinking only."""
+
+
+def rewrite_prompt(state: dict, row: dict) -> str:
+    reports = "\n\n".join(f"[{m['role']}]\n{m['content']}" for m in compact(state["prompt"])[1:])
+    return (
+        REWRITE_PROMPT.replace("{reports}", reports)
+        .replace("{draft}", row["teacher"])
+        .replace("{action}", row["action"])
+    )
+
+
 RESTATE_HINT = (
     "\n\n[Hint for this step: here is one way to think it through.\n<<<\n{analysis}\n>>>\nThink it through yourself, "
     "in your own words, then give exactly this command as your action.]\n```mswea_bash_command\n{action}\n```"
 )
 
 
-def judge(a: str, b: str) -> bool:
-    answer = _chat(JUDGE, [{"role": "user", "content": JUDGE_PROMPT.format(a=a, b=b)}], max_tokens=4096, temperature=0)
+def judge(a: str, b: str) -> bool | None:
+    """Kimi's verdict, or None when the call fails (overload): an unjudged pair is not kept."""
+    try:
+        answer = _chat(
+            JUDGE, [{"role": "user", "content": JUDGE_PROMPT.format(a=a, b=b)}], max_tokens=4096, temperature=0
+        )
+    except Exception as error:  # noqa: BLE001 (one failed call must not stop the batch)
+        print(f"judge call failed: {type(error).__name__}", file=sys.stderr)  # noqa: T201
+        return None
     return answer.strip().upper().startswith("YES") or answer.strip().upper().endswith("YES")
 
 
@@ -177,6 +212,13 @@ def main() -> None:
     r = sub.add_parser("restate-items")
     r.add_argument("teacher", type=Path)
     r.add_argument("hints", type=Path)
+    w = sub.add_parser("rewrite-items")
+    w.add_argument("states", type=Path)
+    w.add_argument("teacher", type=Path)
+    pk = sub.add_parser("pick")
+    pk.add_argument("states", type=Path)
+    pk.add_argument("teacher", type=Path)
+    pk.add_argument("samples", type=Path)
     j = sub.add_parser("judge")
     j.add_argument("teacher", type=Path)
     j.add_argument("rationales", type=Path)
@@ -195,6 +237,26 @@ def main() -> None:
                     print(json.dumps(future.result()), flush=True)  # noqa: T201
                 except Exception as error:  # noqa: BLE001 (one failed call must not stop the batch)
                     print(f"teacher call failed: {type(error).__name__}", file=sys.stderr)  # noqa: T201
+    elif args.cmd == "rewrite-items":
+        states = {s["state"]: s for s in _lines(args.states)}
+        for row in _lines(args.teacher):
+            if row["teacher_ok"]:
+                prompt = [
+                    {"role": "user", "content": rewrite_prompt(states[row["state"]], row), "reasoning_content": ""}
+                ]
+                print(json.dumps({"state": row["state"], "prompt": prompt}))  # noqa: T201
+    elif args.cmd == "pick":
+        states = {s["state"]: s for s in _lines(args.states)}
+        teachers = {row["state"]: row for row in _lines(args.teacher)}
+        for sample in _lines(args.samples):
+            row = teachers[sample["state"]]
+            state = {**states[sample["state"]], "action": row["action"]}
+            for reply in sample["replies"]:
+                text = reply["content"].split("```", 1)[0].strip()
+                ok, _ = claims_ok(state, text)
+                if ok and text and not LEAK.search(text):
+                    print(json.dumps({"state": sample["state"], "reasoning": text, "action": row["action"]}))  # noqa: T201
+                    break
     elif args.cmd == "restate-items":
         hints = {h["state"]: h for h in _lines(args.hints)}
         for row in _lines(args.teacher):
@@ -208,7 +270,8 @@ def main() -> None:
         with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
             verdicts = pool.map(lambda r: judge(teachers[r["state"]]["teacher"], r["reasoning"]), rows)
             for row, verdict in zip(rows, verdicts, strict=True):
-                print(json.dumps({"state": row["state"], "same": verdict}), flush=True)  # noqa: T201
+                if verdict is not None:
+                    print(json.dumps({"state": row["state"], "same": verdict}), flush=True)  # noqa: T201
     else:
         states = {s["state"]: s for s in _lines(args.states)}
         teachers = {row["state"]: row for row in _lines(args.teacher)}
