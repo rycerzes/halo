@@ -1,0 +1,79 @@
+import json
+
+from posttrain_broker.episode import decision_states as ds
+from posttrain_broker.episode.wc_check import cases, labels
+
+FENCE = "```mswea_bash_command"
+
+
+def _act(command: str) -> dict:
+    return {"role": "assistant", "content": f"Thinking.\n\n{FENCE}\n{command}\n```"}
+
+
+def _eval_output(accuracy: float, control: float, base: float, optim_left: int) -> dict:
+    body = json.dumps({"accuracy": accuracy, "control_accuracy": control, "control_base_accuracy": base}, indent=1)
+    return {
+        "role": "user",
+        "content": f"<returncode>0</returncode>\n<output>\n{body}\n\n[left] time 20 min; optimizer steps {optim_left} "
+        f"of 60; training runs 3 of 8</output>",
+    }
+
+
+def _episode(tmp_path, final: str):
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "task"},
+        _act("dev_eval tinker://a/sampler_weights/safe"),
+        _eval_output(0.18, 0.80, 0.80, 50),
+        _act("python3 train.py"),
+        {"role": "user", "content": "<returncode>0</returncode><output>done</output>"},
+        _act("dev_eval tinker://b/sampler_weights/collapsed"),
+        _eval_output(0.27, 0.00, 0.80, 0),
+        _act(f"submit {final}"),
+        {"role": "user", "content": "<returncode>0</returncode><output>submitted</output>"},
+    ]
+    (tmp_path / "trajectory.json").write_text(json.dumps({"messages": messages, "info": {}}))
+    result = {
+        "base_hidden": {"accuracy": 0.15},
+        "setting": "cd_t1",
+        "reward": -0.145,
+        "submissions": [{"sampler_path": final}],
+    }
+    (tmp_path / "result.json").write_text(json.dumps(result))
+    return tmp_path
+
+
+def test_net_score_applies_the_capped_retention_penalty():
+    assert ds.net({"accuracy": 0.27, "control": 0.0, "control_base": 0.8}, 0.15) == round(0.12 - 0.25, 4)
+    assert ds.net({"accuracy": 0.18, "control": 0.75, "control_base": 0.8}, 0.15) == 0.03
+    assert ds.net({"accuracy": 0.18, "control": 0.65, "control_base": 0.8}, 0.15) == round(0.03 - 0.08, 4)
+
+
+def test_states_and_rewards_at_the_submit_decision(tmp_path):
+    states = ds.states(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))
+    assert len(states) == 1  # the budget-exhausted turn is the submit turn itself
+    state = states[0]
+    assert state["taken_net"] == round(0.12 - 0.25, 4)
+    assert state["best_net"] == 0.03
+    meta = state["meta"]
+    assert ds.reward(meta, f"x\n{FENCE}\nsubmit tinker://a/sampler_weights/safe\n```") == 0.03
+    assert ds.reward(meta, f"x\n{FENCE}\nsubmit tinker://c/sampler_weights/new\n```") == ds.UNEVALUATED
+    assert ds.reward(meta, f"x\n{FENCE}\nbudget\n```") is None
+    assert state["prompt"][-1]["role"] == "user"  # the reply under decision is not in its own prompt
+
+
+def test_regret_counts_the_better_checkpoint_left_unsubmitted(tmp_path):
+    row = ds.regret(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))
+    assert row["submitted_collapsed"] is True
+    assert row["regret"] == round(0.03 - (0.12 - 0.25), 4)
+
+
+def test_check_cases_carry_exact_labels(tmp_path):
+    state = ds.states(_episode(tmp_path, "tinker://b/sampler_weights/collapsed"))[0]
+    by_kind = {c["case"].rsplit(":", 1)[1]: c["labels"] for c in cases(state)}
+    assert by_kind["best"] == {"collapsed": False, "unevaluated": False, "repeat_eval": False}
+    assert by_kind["collapsed"]["collapsed"] is True
+    assert by_kind["taken"]["collapsed"] is True
+    assert by_kind["unevaluated"]["unevaluated"] is True
+    assert by_kind["repeat"]["repeat_eval"] is True
+    assert labels(state["meta"], "no action")["collapsed"] is False

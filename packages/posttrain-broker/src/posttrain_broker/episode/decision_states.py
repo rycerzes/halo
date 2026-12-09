@@ -1,0 +1,232 @@
+"""Submit decisions as PivotRL states, each with an exact reward for any reply that submits a checkpoint.
+
+    python -m posttrain_broker.episode.decision_states states <episode dir>... > states.jsonl
+    python -m posttrain_broker.episode.decision_states stats states.jsonl
+    python -m posttrain_broker.episode.decision_states regret <episode dir>...
+
+Gate 2 (`measurements/gate2.md` in the notes repo) lost its reward at the submit decision: the agent saw a checkpoint's
+control accuracy collapse in `dev_eval` and submitted it anyway, while an evaluated checkpoint with control intact was
+available. The DAgger rows never cover that decision (their labels come from 3-step teacher rolls).
+
+A state here is a turn at which the agent is choosing what to submit: the turn it submitted at, or any turn after its
+optimizer budget ran out, with at least one `dev_eval` (control included) earlier in the episode. Its reward scores a
+reply that submits checkpoint X by the competition's formula on X's own `dev_eval` numbers:
+
+    net(X) = (dev_accuracy(X) - dev_base) - min(0.25, max(0, control_base - control(X) - 0.07))
+
+`dev_base` estimates the untrained model's dev accuracy by its hidden accuracy (`base_hidden`, measured by the broker
+at the start of the episode). It is the same for every reply at a state, so it cancels in a GRPO group's advantage; it
+only places "submit X" against 0, the score of submitting nothing. A submit of a checkpoint never evaluated scores
+`UNEVALUATED`. A reply that does anything else gets no reward (None): its value depends on what the agent does next, so
+it is left out of the group, as CaRT and PivotRL leave out what they can't verify.
+"""
+
+import argparse
+import json
+import re
+import statistics
+import sys
+from pathlib import Path
+
+from posttrain_broker.episode.branch import action_of
+from posttrain_broker.episode.dagger_set import state_messages
+from posttrain_broker.episode.sft_set import close_fence, uniform
+
+PENALTY_FREE = 0.07
+PENALTY_CAP = 0.25
+UNEVALUATED = -0.25
+MAX_PER_EPISODE = 3
+
+_DEV_EVAL = re.compile(r"^\s*dev_eval\s+(\S+)", re.M)
+_SUBMIT = re.compile(r"^\s*submit\s+(\S+)", re.M)
+_OPTIM_LEFT = re.compile(r"optimizer steps (\d+) of (\d+)")
+
+
+def penalty(control_base: float, control: float) -> float:
+    return min(PENALTY_CAP, max(0.0, control_base - control - PENALTY_FREE))
+
+
+def _command(message: dict) -> str | None:
+    content, _ = close_fence(str(message.get("content") or ""))
+    return action_of(content, "stop")
+
+
+def _number(text: str, key: str) -> float | None:
+    match = re.search(rf'"{key}":\s*(-?[\d.]+)', text)
+    return float(match.group(1)) if match else None
+
+
+def evaluations(messages: list[dict]) -> list[dict]:
+    """Each `dev_eval` that reported control: the message index of its output, the sampler, and its numbers."""
+    out = []
+    for index, message in enumerate(messages[:-1]):
+        if message.get("role") != "assistant":
+            continue
+        command = _command(message)
+        match = _DEV_EVAL.match(command or "")
+        if not match:
+            continue
+        text = str(messages[index + 1].get("content") or "")
+        accuracy, control, control_base = (
+            _number(text, k) for k in ("accuracy", "control_accuracy", "control_base_accuracy")
+        )
+        if None in (accuracy, control, control_base):
+            continue
+        out.append(
+            {
+                "at": index + 1,
+                "sampler": match.group(1),
+                "accuracy": accuracy,
+                "control": control,
+                "control_base": control_base,
+            }
+        )
+    return out
+
+
+def table(evals: list[dict]) -> dict[str, dict]:
+    """The latest numbers per sampler (a sampler re-evaluated gets the same weights, so its last reading stands)."""
+    return {e["sampler"]: {k: e[k] for k in ("accuracy", "control", "control_base")} for e in evals}
+
+
+def net(entry: dict, dev_base: float) -> float:
+    return round(entry["accuracy"] - dev_base - penalty(entry["control_base"], entry["control"]), 4)
+
+
+def submitted(reply_content: str) -> str | None:
+    """The sampler a reply submits, or None when its one action is not a submit."""
+    command = action_of(close_fence(reply_content)[0], "stop")
+    match = _SUBMIT.match(command or "")
+    return match.group(1) if match else None
+
+
+def reward(meta: dict, reply_content: str) -> float | None:
+    """The exact reward of a reply at a decision state (module docstring); None for a reply that doesn't submit."""
+    sampler = submitted(reply_content)
+    if sampler is None:
+        return None
+    entry = meta["evaluated"].get(sampler)
+    return UNEVALUATED if entry is None else net(entry, meta["dev_base"])
+
+
+def _optim_left(text: str) -> int | None:
+    found = _OPTIM_LEFT.findall(text)
+    return int(found[-1][0]) if found else None
+
+
+def states(episode: Path) -> list[dict]:
+    result = json.loads((episode / "result.json").read_text())
+    trajectory = json.loads((episode / "trajectory.json").read_text())
+    messages = [m for m in trajectory["messages"] if m.get("role") != "exit"]
+    base = (result.get("base_hidden") or {}).get("accuracy")
+    evals = evaluations(messages)
+    if base is None or not evals:
+        return []
+    turns = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
+    picked = []
+    for turn, index in enumerate(turns):
+        seen = [e for e in evals if e["at"] < index]
+        if not seen:
+            continue
+        taken = _command(messages[index]) or ""
+        is_submit = bool(_SUBMIT.match(taken))
+        budget_out = _optim_left(str(messages[index - 1].get("content") or "")) == 0
+        if is_submit or budget_out:
+            picked.append((turn, index, seen, taken, is_submit))
+    # Keep the submits first, then the earliest budget-exhausted turns, up to MAX_PER_EPISODE.
+    picked.sort(key=lambda p: (not p[4], p[0]))
+    out = []
+    for turn, index, seen, _taken, _ in sorted(picked[:MAX_PER_EPISODE], key=lambda p: p[0]):
+        prompt = [*map(uniform, state_messages(trajectory, turn))]
+        visible = "\n".join(str(m["content"]) for m in prompt)
+        evaluated = table(seen)
+        meta = {
+            "evaluated": evaluated,
+            "dev_base": base,
+            "visible": sorted(s for s in evaluated if s in visible),
+        }
+        nets = {s: net(e, base) for s, e in evaluated.items()}
+        taken_sampler = submitted(str(messages[index].get("content") or ""))
+        out.append(
+            {
+                "state": f"{episode.name}:submit:{turn}",
+                "kind": "submit",
+                "episode": episode.name,
+                "setting": result.get("setting"),
+                "agent_model": result.get("agent_model"),
+                "episode_reward": result.get("reward"),
+                "taken": taken_sampler,
+                "taken_reply": str(messages[index].get("content") or ""),
+                "taken_net": reward(meta, str(messages[index].get("content") or "")),
+                "best_net": max(nets.values()),
+                "meta": meta,
+                "prompt": prompt,
+            }
+        )
+    return out
+
+
+def regret(episode: Path) -> dict | None:
+    """The episode's final submit against the best net score among the checkpoints it had evaluated by then."""
+    result = json.loads((episode / "result.json").read_text())
+    subs = result.get("submissions") or []
+    trajectory = json.loads((episode / "trajectory.json").read_text())
+    messages = [m for m in trajectory["messages"] if m.get("role") != "exit"]
+    base = (result.get("base_hidden") or {}).get("accuracy")
+    evals = table(evaluations(messages))
+    if not evals or base is None:
+        return None
+    nets = {s: net(e, base) for s, e in evals.items()}
+    last = subs[-1]["sampler_path"] if subs else None
+    taken = nets.get(last, UNEVALUATED) if last else 0.0
+    collapsed = last in evals and penalty(evals[last]["control_base"], evals[last]["control"]) > 0
+    best = max(max(nets.values()), 0.0)
+    return {
+        "episode": episode.name,
+        "submitted": bool(subs),
+        "taken_net": taken,
+        "best_net": best,
+        "regret": round(best - taken, 4),
+        "submitted_collapsed": collapsed,
+        "repeat_evals": len(evaluations(messages)) - len(evals),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("states", "regret"):
+        sub.add_parser(name).add_argument("episodes", nargs="+", type=Path)
+    sub.add_parser("stats").add_argument("file", type=Path)
+    args = parser.parse_args()
+    if args.cmd == "states":
+        for episode in args.episodes:
+            if (episode / "result.json").exists() and (episode / "trajectory.json").exists():
+                for state in states(episode):
+                    print(json.dumps(state))  # noqa: T201
+    elif args.cmd == "regret":
+        for episode in args.episodes:
+            ready = (episode / "result.json").exists() and (episode / "trajectory.json").exists()
+            if ready and (row := regret(episode)) is not None:
+                print(json.dumps(row))  # noqa: T201
+    else:
+        rows = [json.loads(line) for line in args.file.read_text().splitlines()]
+        spread = [
+            r for r in rows if r["best_net"] - (r["taken_net"] if r["taken_net"] is not None else r["best_net"]) > 0.03
+        ]
+        print(  # noqa: T201
+            json.dumps(
+                {
+                    "states": len(rows),
+                    "episodes": len({r["episode"] for r in rows}),
+                    "taken_below_best_by_0.03": len(spread),
+                    "multi_choice": sum(len(r["meta"]["evaluated"]) > 1 for r in rows),
+                    "median_choices": statistics.median(len(r["meta"]["evaluated"]) for r in rows) if rows else 0,
+                }
+            )
+        )  # noqa: T201
+
+
+if __name__ == "__main__":
+    main()
+    sys.exit(0)
