@@ -3,6 +3,10 @@
     PB_GPU=B200 modal run deploy/modal/score_labels.py --candidates DIR [--out scores.jsonl]   # from packages/posttrain-broker
     PB_GPU=B200 modal run deploy/modal/score_labels.py --mode rationalize --candidates DIR [--out rationales.jsonl]
 
+`--mode sample [--model /cache/models/<path>]` reads DIR/states.jsonl ({state, prompt}) and writes DIR/samples-<tag>.jsonl:
+2 replies per state from the served model (temperature 1.0, top_p 0.95, the episode's sampling), with reasoning, for
+the format smoke (`posttrain_broker.episode.format_smoke`).
+
 `--mode rationalize` reads DIR/rationalize.jsonl (`dagger_set --rationalize DIR`): at each state the student sees a
 hint with the verified action, reasons, and writes its action; up to 4 samples (temperature 1.0, top_p 0.95), and the
 first whose action matches the hint's (whitespace-normalised) and whose text doesn't mention the hint gives the
@@ -61,14 +65,15 @@ LEAK = re.compile(
 ACTION = re.compile(r"```mswea_bash_command\s*\n(.*?)\n```", re.S)
 
 
-def serve() -> tuple[subprocess.Popen | None, dict, str]:
-    """Start vLLM; (server, env, "" or the failure)."""
+def serve(model: str = MODEL) -> tuple[subprocess.Popen | None, dict, str]:
+    """Start vLLM on `model` (the Hub id at REVISION, or a local path); (server, env, "" or the failure)."""
     env = subprocess.run(
         ["bash", "-c", "source /opt/pb-src/deploy/modal/cache_env.sh >/dev/null; env"], capture_output=True, text=True
     ).stdout
     env = dict(line.split("=", 1) for line in env.splitlines() if "=" in line)
     server = subprocess.Popen(
-        ["vllm", "serve", MODEL, "--revision", REVISION, "--served-model-name", "lightning", MODEL,
+        ["vllm", "serve", model, *([] if model.startswith("/") else ["--revision", REVISION]),
+         "--served-model-name", "lightning", MODEL,
          "--host", "127.0.0.1", "--port", "8000", "--trust-remote-code", "--mamba-ssm-cache-dtype", "float32",
          "--reasoning-parser", "nemotron_v3", "--max-model-len", "65536"],
         env=env, stdout=open("/tmp/vllm.log", "w"), stderr=subprocess.STDOUT,  # noqa: SIM115
@@ -84,6 +89,39 @@ def serve() -> tuple[subprocess.Popen | None, dict, str]:
             time.sleep(5)
     print(f"vLLM ready after {time.time() - started:.0f} s", flush=True)  # noqa: T201
     return server, env, ""
+
+
+@app.function(gpu=GPU, cpu=8, memory=65536, timeout=3600, volumes={"/cache": cache})
+def sample(states: bytes, model: str) -> str:
+    server, _, failure = serve(model)
+    if server is None:
+        return failure
+
+    def one(line: str) -> str:
+        item = json.loads(line)
+        messages = [{"role": m["role"], "content": m["content"]} for m in item["prompt"]]
+        body = {"model": "lightning", "messages": messages, "n": 2, "temperature": 1.0, "top_p": 0.95,
+                "max_tokens": 16384}  # fmt: skip
+        request = urllib.request.Request(
+            "http://127.0.0.1:8000/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        choices = json.load(urllib.request.urlopen(request, timeout=1800))["choices"]
+        replies = [
+            {
+                "content": c["message"].get("content") or "",
+                "reasoning": c["message"].get("reasoning_content") or c["message"].get("reasoning") or "",
+                "finish_reason": c.get("finish_reason"),
+            }
+            for c in choices
+        ]
+        return json.dumps({"state": item["state"], "replies": replies})
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        out = list(pool.map(one, states.decode().splitlines()))
+    server.terminate()
+    return "\n".join(out) + "\n"
 
 
 @app.function(gpu=GPU, cpu=8, memory=65536, timeout=3600, volumes={"/cache": cache})
@@ -145,9 +183,13 @@ def score(states: bytes, labels: bytes) -> str:
 
 
 @app.local_entrypoint()
-def main(candidates: str, out: str = "", mode: str = "score"):
+def main(candidates: str, out: str = "", mode: str = "score", model: str = MODEL):
     folder = Path(candidates)
-    if mode == "rationalize":
+    if mode == "sample":
+        result = sample.remote((folder / "states.jsonl").read_bytes(), model)
+        tag = "base" if model == MODEL else model.rstrip("/").replace("/cache/models/", "").replace("/", "-")
+        target = Path(out) if out else folder / f"samples-{tag}.jsonl"
+    elif mode == "rationalize":
         result = rationalize.remote((folder / "rationalize.jsonl").read_bytes())
         target = Path(out) if out else folder / "rationales.jsonl"
     else:
