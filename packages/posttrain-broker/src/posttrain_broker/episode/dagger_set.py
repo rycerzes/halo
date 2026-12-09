@@ -67,8 +67,9 @@ from posttrain_broker.episode.sft_set import NAMES_TEACHER, close_fence, first_p
 
 USABLE = 2
 RUNS_CODE = re.compile(r"(?:^|[\s;&|(])(?:python3?|bash|sh|\./[\w.-]+)\s+(?:-[cm]\s|[\w./-]+\.(?:py|sh)\b)", re.M)
+# "The user wants me to" opens 16.6% of rationalized replies, 0.9% of Lightning's own turns: the hint showing.
 HINT_LEAK = re.compile(
-    r"\bhint\b|given command|provided command|exactly this|asking me to provide|told to (?:run|use)|suggested command",
+    r"\bhint\b|given command|provided command|exactly this|asking me to provide|told to (?:run|use)|suggested command|the user (?:wants|asked|is asking)",
     re.I,
 )
 OTHER_NAMES = re.compile(r"\b(?:Kimi|Moonshot|Nemotron[- ]3[- ]Ultra)\b")

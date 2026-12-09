@@ -55,7 +55,7 @@ HINT = (
 )
 # A rationale that mentions the hint teaches the student to expect one; dagger_set drops these too.
 LEAK = re.compile(
-    r"\bhint\b|given command|provided command|exactly this|asking me to provide|told to (?:run|use)|suggested command",
+    r"\bhint\b|given command|provided command|exactly this|asking me to provide|told to (?:run|use)|suggested command|the user (?:wants|asked|is asking)",
     re.I,
 )
 ACTION = re.compile(r"```mswea_bash_command\s*\n(.*?)\n```", re.S)
