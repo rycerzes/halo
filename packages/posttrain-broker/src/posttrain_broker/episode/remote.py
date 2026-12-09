@@ -153,9 +153,18 @@ class RemoteSandbox:
                 with tarfile.open(fileobj=io.BytesIO(out), mode="r:") as tar:
                     tar.extractall(self.workspace, filter="data")
         finally:
-            self.task.cancel()
-            self.loop.call_soon_threadsafe(self.loop.stop)
             self.sandbox.terminate()
+            asyncio.run_coroutine_threadsafe(self._stop_dialer(), self.loop).result(timeout=30)
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join(timeout=10)
+
+    async def _stop_dialer(self) -> None:
+        """Cancel the dialer and every connection it holds, and wait for them, so none is left pending."""
+        self.task.cancel()
+        others = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        for task in others:
+            task.cancel()
+        await asyncio.gather(*others, return_exceptions=True)
 
 
 class ModalEnvironmentConfig(LocalEnvironmentConfig):
