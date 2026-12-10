@@ -90,3 +90,15 @@ def test_clean_content_cuts_after_the_action_and_unwraps_pseudo_tags():
 
     raw = "<reviewer_verified>\nI list files.\n</reviewer_verified>\n\n" + FENCE + "\nls\n```\n<minimax_thought>\nmore\n</minimax_thought>"
     assert clean_content(raw) == "I list files.\n\n" + FENCE + "\nls\n```"
+
+
+def test_leaking_turns_become_rationalize_items_on_the_stripped_state(tmp_path):
+    from collections import Counter
+
+    d = _episode(tmp_path, train_py=SHORT_TRAIN_PY, submissions=["tinker://x/sampler_weights/step10"], uplift=0.1,
+                 dev={0: (0.1, 0.7), 10: (0.2, 0.7)},
+                 replies=[(_act("python3 train.py 0", "As the hint says, I start."), True)])
+    leaked = []
+    assert episode_rows(d, procedure_hint(), Counter(), leaked) == []
+    assert leaked[0]["action"] == "python3 train.py 0"
+    assert leaked[0]["prompt"][1]["content"] == "TASK TEXT"

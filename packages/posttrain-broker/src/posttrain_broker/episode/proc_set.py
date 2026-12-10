@@ -143,7 +143,7 @@ def turn_problem(row: dict) -> str:
     return ""
 
 
-def episode_rows(directory: Path, hint: str, counts: Counter) -> list[dict]:
+def episode_rows(directory: Path, hint: str, counts: Counter, leaked: list | None = None) -> list[dict]:
     result = json.loads((directory / "result.json").read_text())
     setting = SETTINGS.get(result.get("setting") or "")
     if setting is None or setting.role != "train" or "scripted" in (result.get("agent_model") or ""):
@@ -165,6 +165,11 @@ def episode_rows(directory: Path, hint: str, counts: Counter) -> list[dict]:
     for row in trajectory_rows(trajectory, result, directory.name):
         problem = turn_problem(row)
         counts[f"turn:{problem or 'kept'}"] += 1
+        if problem == "hint-leak" and leaked is not None:
+            content = clean_content(row["completion"][0]["content"])
+            action = content.split("```mswea_bash_command", 1)[1].rsplit("```", 1)[0].strip("\n")
+            leaked.append({"state": f"{directory.name}#t{row['turn']}", "kind": kind, "action": action,
+                           "prompt": [uniform(strip_hint(m, hint)) for m in row["prompt"]]})
         if problem:
             continue
         reply = {**row["completion"][0], "content": clean_content(row["completion"][0]["content"])}
@@ -181,12 +186,40 @@ def main() -> None:
     parser.add_argument("results", type=Path, nargs="+", help="results folders of procedure-workspace batches")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--test-fraction", type=float, default=0.05)
+    parser.add_argument("--rationalize-out", type=Path, default=None,
+                        help="write the hint-leaking turns of kept episodes as score_labels --mode rationalize items")
+    parser.add_argument("--rationales", type=Path, default=None,
+                        help="score_labels --mode rationalize output for those items: matched replies become rows")
     args = parser.parse_args()
     hint, counts, out = procedure_hint(), Counter(), {"train": [], "test": []}
+    leaked = []
     for results in args.results:
         for directory in sorted(p for p in results.iterdir() if (p / "result.json").exists()):
             split = "test" if in_test(directory.name, args.test_fraction) else "train"
-            out[split] += episode_rows(directory, hint, counts)
+            out[split] += episode_rows(directory, hint, counts, leaked)
+    if args.rationalize_out:
+        with args.rationalize_out.open("w") as f:
+            for item in leaked:
+                f.write(json.dumps({k: item[k] for k in ("state", "prompt", "action")}) + "\n")
+        counts["rationalize:items"] = len(leaked)
+    if args.rationales:
+        by_state = {item["state"]: item for item in leaked}
+        for line in args.rationales.read_text().splitlines():
+            got = json.loads(line)
+            item = by_state.get(got["state"])
+            if item is None or not got.get("content"):
+                counts["rationalize:no-match"] += 1
+                continue
+            reply = {"role": "assistant", "content": got["content"], "reasoning_content": got.get("reasoning") or ""}
+            problem = turn_problem({"error": False, "completion": [reply]})
+            if problem:
+                counts[f"rationalize:{problem}"] += 1
+                continue
+            reply["content"] = clean_content(reply["content"])
+            split = "test" if in_test(got["state"].split("#")[0], args.test_fraction) else "train"
+            out[split].append({"messages": [*item["prompt"], uniform(reply)],
+                               "source": f"proc-rationalized/{item['kind']}/{got['state']}"})
+            counts["rationalize:kept"] += 1
     args.out.mkdir(parents=True, exist_ok=True)
     for split, items in out.items():
         with (args.out / f"{split}.jsonl").open("w") as f:
