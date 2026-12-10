@@ -14,7 +14,9 @@ text (inner text kept), unless:
 - its command failed;
 - it isn't one action in the harness's form, or has neither reasoning nor text before the action;
 - it has a think-like tag after cleaning, or one in its reasoning;
-- its text or reasoning names the hint.
+- its text or reasoning names the hint or repeats 8 words of it (sentences that do are scrubbed first);
+- it comes after the program was written and is not one of the procedure's own turns (train.py at the canonical
+  steps with dev_eval, submit, complete): ad-hoc analysis scripts and extra steps of successful episodes stay out.
 Writes DIR/train.jsonl, DIR/test.jsonl (split by episode) and DIR/report.json.
 """
 
@@ -36,9 +38,61 @@ THINK_TAG = re.compile(r"<\s*/?\s*(?:think|thought|thinking|thought_process)\b",
 PROC_LEAK = re.compile(
     r"\bhint\b|works well here|as (?:instructed|suggested|given|shown|provided)|the (?:given|provided|suggested|shown)"
     r" (?:program|procedure|script|code)|(?:program|procedure|script|code) (?:given|provided|suggested|shown)"
-    r"|exactly as|write (?:this|the) program|already (?:been )?(?:provided|given|specified)|the user (?:wants|asked|is asking)",
+    r"|exactly as|write (?:this|the) program|already (?:been )?(?:provided|given|specified)|the user (?:wants|asked|is asking)"
+    r"|in the prompt|as specified|specified (?:in|by) the|the instructions? (?:say|says|tell|give)|i(?:'m| am) told"
+    r"|from the (?:instructions?|task|hint)|(?:the|my) instructions\b|the task (?:says|gives|tells|describes|specifies)"
+    r"|\b(?:provided|given|supplied|suggested|specified|recommended|prescribed)\s+(?:`?train\.py`?|template|script|code"
+    r"|program|procedure|formula|approach|steps?|plan|scoring)\b|\bhinted\b|(?<!chat )\btemplate\b|\bthe user is\b"
+    r"|\b(?:description|program|code|procedure|script|formula|steps?) (?:provided|given|described|shown|listed) (?:in|by|above)\b",
     re.I,
 )
+
+
+def _shingles(text: str, n: int = 8) -> set[tuple[str, ...]]:
+    words = re.findall(r"[a-z0-9_.]+", text.lower())
+    return {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
+
+
+def quotes_hint(text: str) -> bool:
+    """The text repeats 8 words in a row of the hint's prose (the program's code aside)."""
+    from posttrain_broker.episode.workspace import PROCEDURE_HINT_HEAD
+
+    return bool(_shingles(text) & _shingles(PROCEDURE_HINT_HEAD))
+
+
+CANONICAL_STEPS = {0, 5, 10, 15, 20, 40}
+TRAIN_STEP = re.compile(r"python3 train\.py (\d+)")
+
+
+def turn_kind(content: str) -> str:
+    action = content.split("```mswea_bash_command", 1)[-1]
+    if "train.py" in action and "<<" in action:
+        return "write"
+    steps = {int(x) for x in TRAIN_STEP.findall(action)}
+    if steps:
+        return "train" if steps <= CANONICAL_STEPS else "train-off"
+    if re.search(r"(?:^|[;&|\s])submit\s", action):
+        return "submit"
+    if "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" in action:
+        return "complete"
+    return "other"
+FORMAT_ECHO = re.compile(r"your reasoning and analysis here|format_example|explain why you want to perform the action", re.I)
+SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def scrub(text: str) -> str:
+    """The text without the sentences that name the hint (each line and sentence checked on its own)."""
+    kept = [part for part in SENTENCE.split(text)
+            if part.strip() and not (PROC_LEAK.search(part) or HINT_LEAK.search(part) or quotes_hint(part))]
+    return " ".join(p.strip() for p in kept)
+
+
+def scrub_reply(reply: dict) -> dict:
+    content = clean_content(reply.get("content") or "") or ""
+    head, sep, action = content.partition("```mswea_bash_command")
+    head = scrub(head)
+    return {**reply, "content": (head + "\n\n" if head else "") + sep + action,
+            "reasoning_content": scrub(reply.get("reasoning_content") or "")}
 PENALTY_CAP, PENALTY_FREE = 0.25, 0.07
 
 
@@ -137,8 +191,10 @@ def turn_problem(row: dict) -> str:
         return "no-reasoning-or-text"
     if THINK_TAG.search(reply.get("reasoning_content") or "") or THINK_TAG.search(content):
         return "tag"
-    text = content + "\n" + (reply.get("reasoning_content") or "")
-    if PROC_LEAK.search(text) or HINT_LEAK.search(text):
+    if FORMAT_ECHO.search(content) or FORMAT_ECHO.search(reply.get("reasoning_content") or ""):
+        return "format-echo"
+    text = content.split("```mswea_bash_command", 1)[0] + "\n" + (reply.get("reasoning_content") or "")
+    if PROC_LEAK.search(text) or HINT_LEAK.search(text) or quotes_hint(text):
         return "hint-leak"
     return ""
 
@@ -162,8 +218,20 @@ def episode_rows(directory: Path, hint: str, counts: Counter, leaked: list | Non
         counts["episode:hint-not-found"] += 1
         return []
     out = []
+    launched = False
     for row in trajectory_rows(trajectory, result, directory.name):
+        kind_of_turn = turn_kind(clean_content(row["completion"][0].get("content") or "") or "")
+        launched = launched or kind_of_turn == "write"
+        if launched and kind_of_turn in ("other", "train-off"):
+            counts[f"turn:off-procedure-{kind_of_turn}"] += 1
+            continue
         problem = turn_problem(row)
+        if problem == "hint-leak":
+            scrubbed = scrub_reply(row["completion"][0])
+            if not turn_problem({**row, "completion": [scrubbed]}):
+                row = {**row, "completion": [scrubbed]}
+                problem = ""
+                counts["turn:scrubbed"] += 1
         counts[f"turn:{problem or 'kept'}"] += 1
         if problem == "hint-leak" and leaked is not None:
             content = clean_content(row["completion"][0]["content"])

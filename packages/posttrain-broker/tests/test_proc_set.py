@@ -37,6 +37,7 @@ def test_kept_episode_rows_have_the_hint_stripped_and_failed_or_leaking_turns_dr
                  dev={0: (0.1, 0.7), 10: (0.2, 0.7)},
                  replies=[(_act("cat train.py"), True), (_act("python3 train.py 5"), False),
                           (_act("submit x", "The hint says to submit."), True), (_act("submit y"), True)])
+    # the third turn is only the hint sentence: scrubbing leaves neither text nor reasoning, so it is dropped
     counts = Counter()
     rows = episode_rows(d, procedure_hint(), counts)
     assert [r["messages"][-1]["content"].split("\n")[-2] for r in rows] == ["cat train.py", "submit y"]
@@ -102,3 +103,36 @@ def test_leaking_turns_become_rationalize_items_on_the_stripped_state(tmp_path):
     assert episode_rows(d, procedure_hint(), Counter(), leaked) == []
     assert leaked[0]["action"] == "python3 train.py 0"
     assert leaked[0]["prompt"][1]["content"] == "TASK TEXT"
+
+
+def test_scrub_drops_only_the_sentences_that_name_the_hint():
+    from posttrain_broker.episode.proc_set import scrub, scrub_reply, turn_problem
+
+    assert scrub("The user wants me to train. I write train.py first. Then I run step 0.") == \
+        "I write train.py first. Then I run step 0."
+    reply = {"content": _act("python3 train.py 0", "As the hint says, start."), "reasoning_content":
+             "The program is provided in the prompt.\nI start a new run at step 0 and evaluate it."}
+    clean = scrub_reply(reply)
+    assert turn_problem({"error": False, "completion": [clean]}) == ""
+    assert clean["reasoning_content"] == "I start a new run at step 0 and evaluate it."
+    assert "hint" not in clean["content"]
+
+
+def test_quotes_of_the_hint_and_off_procedure_turns_are_caught():
+    from posttrain_broker.episode.proc_set import quotes_hint, turn_kind, turn_problem
+
+    assert quotes_hint("Score each checkpoint as its accuracy minus the step-0 accuracy, as told.")
+    assert not quotes_hint("Step 5 has the best score, so I submit it.")
+    from posttrain_broker.episode.proc_set import PROC_LEAK
+
+    for leak in ("based on the provided template", "the provided train.py code", "follow the hinted approach",
+                 "compute scores based on the specified formula", "The user is pointing out a format error"):
+        assert PROC_LEAK.search(leak), leak
+    for fine in ("Creates a chat template prompt", "I provided two code blocks", "the 20 samples provided"):
+        assert not PROC_LEAK.search(fine), fine
+    leak = {"error": False, "completion": [{"content": _act("ls"), "reasoning_content": "Using the formula from the instructions."}]}
+    assert turn_problem(leak) == "hint-leak"
+    assert turn_kind(_act("python3 train.py 25 && dev_eval x")) == "train-off"
+    assert turn_kind(_act("python3 train.py 15 && dev_eval x")) == "train"
+    assert turn_kind(_act("cat <<'EOF' > train.py\nx\nEOF")) == "write"
+    assert turn_kind(_act("submit $(cat sampler_5.txt)")) == "submit"
