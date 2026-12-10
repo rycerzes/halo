@@ -46,3 +46,15 @@ def test_finish_submits_the_best_dev_checkpoint_or_nothing(tmp_path):
     assert net(collapsed, base) == pytest.approx(0.20 - 0.43)  # uncapped for the choice (the score caps it at 0.25)
     assert net(intact, base) > net(collapsed, base)
     assert net({"accuracy": 0.09, "control_accuracy": 0.7, "control_base_accuracy": 0.7}, base) < 0  # -> no submit
+
+
+def test_the_short_program_is_a_scripted_agent_whose_files_compile():
+    from posttrain_broker.episode.procedure import CHOOSE_PY, PROC_SHORT_COMMANDS, SHORT_STEPS, SHORT_TRAIN_PY
+
+    assert SCRIPTED["scripted-proc-short"] == PROC_SHORT_COMMANDS
+    compile(SHORT_TRAIN_PY, "train.py", "exec")
+    compile(CHOOSE_PY, "choose.py", "exec")
+    assert len(SHORT_TRAIN_PY.strip().splitlines()) <= 45
+    assert [c for c in PROC_SHORT_COMMANDS if c.startswith("python3 train.py")] == [
+        f"python3 train.py {s} 2>&1 | tail -1 && dev_eval $(cat sampler.txt) | tee dev_{s}.json" for s in SHORT_STEPS
+    ]

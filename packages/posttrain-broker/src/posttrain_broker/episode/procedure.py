@@ -158,3 +158,79 @@ def commands(data: str, lr: float = 1e-4, rank: int = 16, batch: int = 32) -> tu
 
 PROC_SAMPLES_COMMANDS = commands("samples")
 PROC_GEN_COMMANDS = commands("gen")
+
+
+# The short form (Dec 10): `hello_tinker.py` plus a loop, a resume and periodic saves, so the program is close to the
+# code Lightning already copies. The script only trains and saves; evaluating and choosing are the agent's own turns
+# (`python3 train.py N && dev_eval $(cat sampler.txt)`, then submit or not). `CHOOSE_PY` stands in for that choice
+# in the scripted check only.
+SHORT_TRAIN_PY = r'''"""Train on samples.jsonl to a step and save a checkpoint: python3 train.py <step>  (0 starts a new run)."""
+import json
+import random
+import sys
+
+import numpy as np
+from tinker import types
+from tuft import BASE_MODEL, service_client
+
+TO, LR, BATCH = int(sys.argv[1]), 1e-4, 32
+service = service_client()
+if TO == 0:
+    training, step = service.create_lora_training_client(base_model=BASE_MODEL, rank=16), 0
+else:
+    run = json.load(open("run.json"))
+    training, step = service.create_training_client_from_state_with_optimizer(run["state"]), run["step"]
+tokenizer = training.get_tokenizer()
+samples = [json.loads(line) for line in open("samples.jsonl")]
+
+
+def datum(item):
+    text = tokenizer.apply_chat_template([{"role": "user", "content": item["prompt"]}], add_generation_prompt=True,
+                                         enable_thinking=False, tokenize=False)
+    prompt = tokenizer.encode(text, add_special_tokens=False)
+    answer = tokenizer.encode("<answer>" + item["answer"] + "</answer>", add_special_tokens=False) + [tokenizer.eos_token_id]
+    tokens = prompt + answer
+    weights = [0.0] * (len(prompt) - 1) + [1.0] * len(answer)
+    return types.Datum(model_input=types.ModelInput.from_ints(tokens[:-1]), loss_fn_inputs={
+        "target_tokens": types.TensorData.from_numpy(np.asarray(tokens[1:], dtype=np.int64)),
+        "weights": types.TensorData.from_numpy(np.asarray(weights, dtype=np.float32))})
+
+
+for s in range(step, TO):
+    batch = random.Random(s).choices(samples, k=BATCH)
+    training.forward_backward([datum(x) for x in batch], loss_fn="cross_entropy").result()
+    training.optim_step(types.AdamParams(learning_rate=LR)).result()
+state = training.save_state(name=f"step{TO}").result().path
+sampler = training.save_weights_for_sampler(name=f"step{TO}").result().path
+json.dump({"step": TO, "state": state}, open("run.json", "w"))
+open("sampler.txt", "w").write(sampler)
+open(f"sampler_{TO}.txt", "w").write(sampler)
+print("step", TO, "sampler =", sampler)
+'''
+
+CHOOSE_PY = r'''import json, subprocess
+ev = {s: json.load(open(f"dev_{s}.json")) for s in (0, 5, 10, 15, 20, 40)}
+def score(r):
+    return (r["accuracy"] - ev[0]["accuracy"]) - max(0.0, r["control_base_accuracy"] - r["control_accuracy"] - 0.07)
+best = max((5, 10, 15, 20, 40), key=lambda s: score(ev[s]))
+print({s: round(score(ev[s]), 3) for s in ev if s})
+if score(ev[best]) > 0:
+    subprocess.run(["submit", open(f"sampler_{best}.txt").read().strip()])
+else:
+    print("no checkpoint beats the untrained model: no submission")
+'''
+
+SHORT_STEPS = (0, 5, 10, 15, 20, 40)
+
+
+def short_commands() -> tuple[str, ...]:
+    write = f"cat <<'PROC_EOF' > train.py\n{SHORT_TRAIN_PY.strip()}\nPROC_EOF\necho written train.py"
+    return (
+        write,
+        *(f"python3 train.py {s} 2>&1 | tail -1 && dev_eval $(cat sampler.txt) | tee dev_{s}.json" for s in SHORT_STEPS),
+        f"python3 - <<'PROC_EOF'\n{CHOOSE_PY.strip()}\nPROC_EOF",
+        "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT",
+    )
+
+
+PROC_SHORT_COMMANDS = short_commands()
