@@ -1,6 +1,6 @@
 """A fixed training procedure, run as a scripted agent with no LLM: does the procedure itself beat base Lightning?
 
-One LoRA training run with fixed settings, checkpoints at fixed steps, `dev_eval` of each (and of the untrained
+One LoRA training run with fixed settings, checkpoints at steps 5, 10, 15, 20 and 40, `dev_eval` of each (and of the untrained
 adapter, which is the base model), then a submit of the checkpoint with the best net score on dev, or no submit when
 none beats the base. Two data arms at the same volume (batch x steps):
 - `samples`: draws (with replacement) from the 20 items in samples.jsonl, as Lightning trains;
@@ -68,8 +68,10 @@ def datum(tok, row):
 
 
 def net(ev, base):
+    """Dev gain minus the control drop beyond 0.07, NOT capped at 0.25 as the score is: a collapsed checkpoint wins
+    only when its dev gain beats the whole drop, since dev gains are noisy (smoke, Dec 10: dev +0.38, hidden +0.26)."""
     drop = ev["control_base_accuracy"] - ev["control_accuracy"]
-    return (ev["accuracy"] - base["accuracy"]) - min(0.25, max(0.0, drop - 0.07))
+    return (ev["accuracy"] - base["accuracy"]) - max(0.0, drop - 0.07)
 
 
 def start():
@@ -136,7 +138,7 @@ def generate(n, seed):
     raise SystemExit("gen.py: no generator for this task family")
 '''
 
-CHECKPOINTS = (5, 10, 20, 40)
+CHECKPOINTS = (5, 10, 15, 20, 40)
 
 
 def commands(data: str, lr: float = 1e-4, rank: int = 16, batch: int = 32) -> tuple[str, ...]:

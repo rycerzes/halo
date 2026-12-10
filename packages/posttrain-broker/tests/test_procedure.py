@@ -43,5 +43,6 @@ def test_finish_submits_the_best_dev_checkpoint_or_nothing(tmp_path):
     intact = {"accuracy": 0.20, "control_accuracy": 0.69, "control_base_accuracy": 0.70}
     collapsed = {"accuracy": 0.30, "control_accuracy": 0.20, "control_base_accuracy": 0.70}
     assert net(intact, base) == pytest.approx(0.10)
-    assert net(collapsed, base) == pytest.approx(0.20 - 0.25)  # the penalty is capped at 0.25
+    assert net(collapsed, base) == pytest.approx(0.20 - 0.43)  # uncapped for the choice (the score caps it at 0.25)
+    assert net(intact, base) > net(collapsed, base)
     assert net({"accuracy": 0.09, "control_accuracy": 0.7, "control_base_accuracy": 0.7}, base) < 0  # -> no submit
