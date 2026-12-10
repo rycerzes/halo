@@ -55,7 +55,7 @@ lr_scheduler_type: cosine
 warmup_steps: 7                       # about 5% of the run
 
 # --- Checkpointing & evaluation ---
-save_steps: 73                        # about one save an epoch
+save_steps: 30                        # about one save an epoch (718 rows of ~5k tokens, ~3 a pack, 8 packs a step)
 save_total_limit: 3
 save_only_model: true
 eval_strategy: steps
