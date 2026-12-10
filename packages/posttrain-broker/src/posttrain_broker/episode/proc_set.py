@@ -258,6 +258,9 @@ def main() -> None:
                         help="write the hint-leaking turns of kept episodes as score_labels --mode rationalize items")
     parser.add_argument("--rationales", type=Path, default=None,
                         help="score_labels --mode rationalize output for those items: matched replies become rows")
+    parser.add_argument("--repeat", default="",
+                        help="train-split repeats by turn kind, e.g. write=3,submit=2 (kinds: write, train, submit, "
+                             "complete, other): the turns that start and end the procedure are rare in an episode")
     args = parser.parse_args()
     hint, counts, out = procedure_hint(), Counter(), {"train": [], "test": []}
     leaked = []
@@ -265,6 +268,14 @@ def main() -> None:
         for directory in sorted(p for p in results.iterdir() if (p / "result.json").exists()):
             split = "test" if in_test(directory.name, args.test_fraction) else "train"
             out[split] += episode_rows(directory, hint, counts, leaked)
+    repeat = {k: int(v) for k, v in (part.split("=") for part in args.repeat.split(",") if part)}
+    if repeat:
+        extra = []
+        for row in out["train"]:
+            kind = turn_kind(row["messages"][-1]["content"])
+            extra += [row] * (repeat.get(kind, 1) - 1)
+            counts[f"repeat:{kind}"] += repeat.get(kind, 1) - 1
+        out["train"] += extra
     args.out.mkdir(parents=True, exist_ok=True)
     if args.rationalize_out:
         args.rationalize_out.parent.mkdir(parents=True, exist_ok=True)
