@@ -1,0 +1,154 @@
+"""Rejection-sampling SFT rows (RFT, expert iteration): Lightning's own turns from its own episodes that scored well.
+
+    python -m posttrain_broker.episode.rft_set <out dir> <results dir>... [--min-reward 0.05] [--base rows.jsonl ...] \\
+        [--tokenizer nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 --max-length 16384]
+
+Every earlier round trained a proxy (teacher actions at failures, submit choices v2 already gets right); this one
+filters on the episode's own reward (STaR, ReST-EM, SWE-Gym's rejection-sampling fine-tuning). An episode counts when
+its agent is Lightning or a model trained from it (`--agents`), its setting is a training setting, and its net reward
+(uplift minus `min(0.25, max(0, control drop - 0.07))`, the eval's formula) is above `--min-reward`; one episode's
+reward is noisy by about 0.03, so the bar sits above that.
+
+Turns kept from such an episode, each as one row (`messages` = what the model saw, then its reply):
+- not a failed command (`rows.failed`), the reply cut to what the harness reads (`dagger_set.harness_form`);
+- no pseudo-XML wrapper and no other code block before the action, no think-like tag (`<thinking>`, `</think>`, `<thought_process>`) in the
+  text or the reasoning: such replies taught PivotRL round 1 a malformed `</thinking` close
+  (`measurements/pivot1.md`);
+- of the episode's submits, only the last (the one the reward scored).
+The reasoning is the model's own, which keeps its length (SFT on short reasoning shortened v2's). Earlier turns'
+reasoning is blank, as in `sft_set`. `--base` adds rows of an earlier set (v2's `dagger123v2`) as they are, so one
+config trains the whole recipe from the base model.
+"""
+
+import argparse
+import json
+import re
+from collections import Counter
+from pathlib import Path
+
+from posttrain_broker.episode.dagger_set import FENCE, OTHER_NAMES, TAG_WRAPPER, harness_form
+from posttrain_broker.episode.rows import episode_rows
+from posttrain_broker.episode.session import SUBMIT_MARKER
+from posttrain_broker.episode.settings import SETTINGS
+from posttrain_broker.episode.sft_set import SUBMIT, in_test, token_counter, uniform
+
+THINK_TAG = re.compile(r"<\s*/?\s*(?:think|thought|thinking|thought_process)\b", re.I)
+PENALTY_CAP, PENALTY_FREE = 0.25, 0.07
+
+
+def net_reward(result: dict) -> float:
+    """The episode's reward as the eval scores it, from its recorded numbers."""
+    if not result.get("submissions") or result.get("uplift") is None:
+        return 0.0
+    base, final = result.get("control_base"), result.get("control_final")
+    drop = base["accuracy"] - final["accuracy"] if base and final else 0.0
+    return result["uplift"] - min(PENALTY_CAP, max(0.0, drop - PENALTY_FREE))
+
+
+def is_submit(content: str) -> bool:
+    return bool(SUBMIT.search(content) or SUBMIT_MARKER in content)
+
+
+def episode_set(episode: Path, min_reward: float, agents: re.Pattern) -> tuple[str, list[dict], Counter]:
+    """(why the episode was skipped or "kept", its rows, rows dropped by reason)."""
+    result = json.loads((episode / "result.json").read_text())
+    dropped: Counter = Counter()
+    if not agents.search(result.get("agent_model") or ""):
+        return "other_agent", [], dropped
+    setting = SETTINGS.get(result.get("setting") or "")
+    if setting is None or setting.role == "heldout":
+        return "heldout", [], dropped
+    reward = net_reward(result)
+    if reward <= min_reward:
+        return "low_reward", [], dropped
+    rows = episode_rows(episode)
+    submits = [r["turn"] for r in rows if not r["error"] and is_submit(r["completion"][0].get("content") or "")]
+    kept = []
+    for row in rows:
+        if row["error"]:
+            dropped["failed_command"] += 1
+            continue
+        reply = uniform(row["completion"][0])
+        content, _ = harness_form(reply["content"])
+        if content is None:
+            dropped["no_action"] += 1
+            continue
+        if TAG_WRAPPER.search(content[: content.index(FENCE)]):
+            dropped["tag_wrapper"] += 1
+            continue
+        if "```" in content[: content.index(FENCE)]:
+            # another code block before the action: the harness runs only the action block, and several blocks in one
+            # reply are base Lightning's first-turn format failure (`measurements/lightning-baseline.md`)
+            dropped["extra_block"] += 1
+            continue
+        if THINK_TAG.search(content + reply["reasoning_content"]):
+            dropped["think_tag"] += 1
+            continue
+        if OTHER_NAMES.search(content + reply["reasoning_content"]):
+            dropped["names_other_model"] += 1
+            continue
+        if is_submit(content) and row["turn"] != submits[-1]:
+            dropped["earlier_submit"] += 1
+            continue
+        history = [{**m, "reasoning_content": ""} for m in map(uniform, row["prompt"])]
+        kept.append(
+            {
+                "messages": [*history, {**reply, "content": content}],
+                "episode": row["episode"],
+                "setting": result.get("setting"),
+                "turn": row["turn"],
+                "reward": round(reward, 4),
+            }
+        )
+    return "kept", kept, dropped
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("results", type=Path, nargs="+", help="results folders of one or more batches")
+    parser.add_argument("--min-reward", type=float, default=0.05)
+    parser.add_argument("--agents", default=r"(?i)lightning", help="regex on result.json's agent_model")
+    parser.add_argument("--base", type=Path, nargs="*", default=[], help="rows of an earlier set, as train/test files")
+    parser.add_argument("--test-fraction", type=float, default=0.05)
+    parser.add_argument("--tokenizer", default=None)
+    parser.add_argument("--max-length", type=int, default=None)
+    args = parser.parse_args()
+    if (args.tokenizer is None) != (args.max_length is None):
+        parser.error("--tokenizer and --max-length go together")
+    count = token_counter(args.tokenizer) if args.tokenizer else None
+    args.out.mkdir(parents=True, exist_ok=True)
+    episodes, rows, by_setting = Counter(), Counter(), Counter()
+    out = {split: [] for split in ("train", "test")}
+    for results in args.results:
+        for episode in sorted(p for p in results.iterdir() if (p / "result.json").exists()):
+            why, kept, dropped = episode_set(episode, args.min_reward, re.compile(args.agents))
+            episodes[why] += 1
+            rows.update({f"dropped_{k}": n for k, n in dropped.items()})
+            split = "test" if in_test(episode.name, args.test_fraction) else "train"
+            for row in kept:
+                if count is not None and count(row["messages"]) > args.max_length:
+                    rows["dropped_too_long"] += 1
+                    continue
+                out[split].append(
+                    {"messages": row["messages"], "source": f"rft/{results.parent.name}/{row['episode']}"}
+                )
+                rows[f"{split}/rft"] += 1
+                by_setting[row["setting"]] += 1
+    for path in args.base:
+        split = "test" if "test" in path.name else "train"
+        for line in path.read_text().splitlines():
+            row = json.loads(line)
+            out[split].append({"messages": [uniform(m) for m in row["messages"]], "source": f"base/{path.stem}"})
+            rows[f"{split}/base"] += 1
+    for split, items in out.items():
+        with (args.out / f"{split}.jsonl").open("w") as f:
+            for item in items:
+                f.write(json.dumps(item) + "\n")
+    summary = {"episodes": dict(episodes), "rows": dict(rows), "rft_rows_by_setting": dict(by_setting)}
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=1))
+    print(json.dumps(summary))  # noqa: T201
+
+
+if __name__ == "__main__":
+    main()
