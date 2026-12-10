@@ -159,9 +159,22 @@ def outcome(result: dict, workspace: Path) -> str:
 
 
 def strip_hint(message: dict, hint: str) -> dict:
+    """A history message without the hint: the task text loses the hint itself; an earlier assistant turn is cut to
+    the harness form with pseudo-tags unwrapped and the sentences that name the hint scrubbed from its text, and its
+    reasoning dropped (the chat template renders no reasoning before the last user message anyway). Without this the
+    rows' contexts hold the agent's own earlier remarks about a hint that a real episode never has."""
     content = message.get("content")
     if isinstance(content, str) and hint in content:
-        return {**message, "content": content.replace(hint, "")}
+        message = {**message, "content": content.replace(hint, "")}
+    if message.get("role") == "assistant":
+        cleaned = clean_content(str(message.get("content") or ""))
+        if cleaned is None:
+            text = scrub(str(message.get("content") or ""))
+        else:
+            head, sep, action = cleaned.partition("```mswea_bash_command")
+            head = scrub(head)
+            text = (head + "\n\n" if head else "") + sep + action
+        message = {"role": "assistant", "content": text}
     return message
 
 

@@ -136,3 +136,13 @@ def test_quotes_of_the_hint_and_off_procedure_turns_are_caught():
     assert turn_kind(_act("python3 train.py 15 && dev_eval x")) == "train"
     assert turn_kind(_act("cat <<'EOF' > train.py\nx\nEOF")) == "write"
     assert turn_kind(_act("submit $(cat sampler_5.txt)")) == "submit"
+
+
+def test_history_turns_lose_their_hint_remarks_and_reasoning():
+    from posttrain_broker.episode.proc_set import strip_hint
+
+    turn = {"role": "assistant", "content": _act("ls", "The hint says to write train.py. I list files first."),
+            "reasoning_content": "The hint says so."}
+    clean = strip_hint(turn, procedure_hint())
+    assert "hint" not in clean["content"].lower() and "I list files first." in clean["content"]
+    assert "reasoning_content" not in clean
