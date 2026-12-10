@@ -197,7 +197,9 @@ def main() -> None:
         for directory in sorted(p for p in results.iterdir() if (p / "result.json").exists()):
             split = "test" if in_test(directory.name, args.test_fraction) else "train"
             out[split] += episode_rows(directory, hint, counts, leaked)
+    args.out.mkdir(parents=True, exist_ok=True)
     if args.rationalize_out:
+        args.rationalize_out.parent.mkdir(parents=True, exist_ok=True)
         with args.rationalize_out.open("w") as f:
             for item in leaked:
                 f.write(json.dumps({k: item[k] for k in ("state", "prompt", "action")}) + "\n")
