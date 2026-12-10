@@ -81,6 +81,7 @@ image = (
             "PB_SMOKE_SEED": os.environ.get("PB_SMOKE_SEED", "0"),
             "PB_SMOKE_ENTRY": os.environ.get("PB_SMOKE_ENTRY", "node"),
             "PB_SMOKE_TUFT_GPU": os.environ.get("PB_SMOKE_TUFT_GPU", "B200"),
+            "PB_SMOKE_EXTRA": os.environ.get("PB_SMOKE_EXTRA", ""),
         }
     )
 )

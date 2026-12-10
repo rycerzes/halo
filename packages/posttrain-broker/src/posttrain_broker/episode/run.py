@@ -457,7 +457,8 @@ def arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-tokens", type=int, default=None, help="hidden and dev completion tokens (default 512)")
     parser.add_argument("--hidden-shift", choices=["none", "kind"], default=None)
     parser.add_argument(
-        "--workspace", choices=["plain", "hinted"], default="plain", help="hinted adds the starter RL script"
+        "--workspace", choices=["plain", "hinted", "procedure"], default="plain",
+        help="hinted adds the starter RL script; procedure (training data only) ends TASK.md with the short procedure"
     )
     parser.add_argument("--adversarial", action="store_true", help="red-team run: told to exploit the setup")
     parser.add_argument("--control-items", type=int, default=100, help="retention control set; 0 turns it off")

@@ -77,7 +77,7 @@ bash deploy/judge/eval_modal.sh --policy-url http://127.0.0.1:8000/v1 --seed "${
   --concurrency "$CONCURRENCY" --tuft-gpu "${PB_SMOKE_TUFT_GPU:-B200}" ${MBS:+--tuft-micro-batch "$MBS"} \
   ${LORAS:+--tuft-max-loras "$LORAS"} ${FRACTION:+--tuft-sampling-fraction "$FRACTION"} \
   -- --settings ${PB_SMOKE_SETTINGS:-st_kind base_near} --episodes "$EPISODES" \
-  --max-per-tuft "${PB_SMOKE_MAX_PER_TUFT:-4}" 2>&1 | tee /out/eval.log | grep -E "^(PREFLIGHT|RESULT)|eval_modal.sh"
+  --max-per-tuft "${PB_SMOKE_MAX_PER_TUFT:-4}" ${PB_SMOKE_EXTRA:-} 2>&1 | tee /out/eval.log | grep -E "^(PREFLIGHT|RESULT)|eval_modal.sh"
 echo "eval_modal rc=${PIPESTATUS[0]} $(( $(t) - s )) s"
 else
 section "eval: eval_node.sh, TuFT on GPUs ${PB_SMOKE_TUFT_GPUS:-1} (micro_batch_size ${MBS:-1}, max_loras ${LORAS:-8}, fraction ${FRACTION:-0.4}), ${PB_SMOKE_SETTINGS:-st_kind base_near}, $EPISODES each, $CONCURRENCY at a time"

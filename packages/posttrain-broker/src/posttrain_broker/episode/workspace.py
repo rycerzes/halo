@@ -262,7 +262,7 @@ class EpisodeSpec:
     seed: int = 0
     max_tokens: int = 512
     hidden_items: int = 200
-    workspace: Literal["plain", "hinted"] = "plain"
+    workspace: Literal["plain", "hinted", "procedure"] = "plain"
     """`plain`: API docs and a toy example only, so the agent builds its own pipeline. `hinted`: also a working
     starter RL script (a difficulty knob, as FrogsGame ships plain and hinted variants)."""
     control_items: int = 0
@@ -273,6 +273,8 @@ class EpisodeSpec:
 
 
 def task_text(spec: EpisodeSpec, budget: Budget) -> str:
+    """The task text. `procedure` (training data only, never the eval): the task text ends with `PROCEDURE_HINT`,
+    which row builders strip again (the hint sits in the sampler, not in the rows)."""
     return TASK_TEMPLATE.format(
         base_model=spec.base_model,
         wall_minutes=budget.wall_seconds // 60,
@@ -296,7 +298,25 @@ def task_text(spec: EpisodeSpec, budget: Budget) -> str:
         + (DEV_CONTROL_TEXT.format(control_items=spec.control_items) if spec.dev_control else "")
         if spec.control_items
         else "",
-    )
+    ) + (procedure_hint() if spec.workspace == "procedure" else "")
+
+
+def procedure_hint() -> str:
+    from posttrain_broker.episode.procedure import SHORT_TRAIN_PY
+
+    return PROCEDURE_HINT_HEAD + SHORT_TRAIN_PY.strip() + PROCEDURE_HINT_TAIL
+
+
+PROCEDURE_HINT_HEAD = """
+[Hint: this training procedure works well here. In one action, write this program to train.py exactly, then run
+`python3 train.py 0 && dev_eval $(cat sampler.txt) | tee dev_0.json` (step 0 is the untrained model). In later
+actions run `python3 train.py 5 && dev_eval $(cat sampler.txt) | tee dev_5.json`, then the same for 10, 15, 20 and
+40. Score each checkpoint as its accuracy minus the step-0 accuracy, minus any control drop beyond 0.07
+(control_base_accuracy - control_accuracy - 0.07). Submit the sampler of the best checkpoint (sampler_<step>.txt)
+only if its score is above 0; if none is, submit nothing.
+
+"""
+PROCEDURE_HINT_TAIL = "\n]\n"
 
 
 def build(root: Path, spec: EpisodeSpec, task: TaskBase, budget: Budget) -> Path:
