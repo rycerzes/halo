@@ -36,6 +36,7 @@ from minisweagent.models.utils.actions_text import parse_regex_actions
 from posttrain_broker.episode.branch import Brancher, BranchingAgent
 from posttrain_broker.episode.broker import Budget
 from posttrain_broker.episode.history import visible_history
+from posttrain_broker.episode.procedure import PROC_GEN_COMMANDS, PROC_SAMPLES_COMMANDS
 from posttrain_broker.episode.redaction import take_secrets
 from posttrain_broker.episode.sandbox import COMMAND_MEMORY_MB
 from posttrain_broker.episode.session import EpisodeSession, Infrastructure, SessionConfig
@@ -195,6 +196,8 @@ SCRIPTED = {
     "scripted-starter": STARTER_COMMANDS,  # hinted workspace only: it runs starter_rl.py
     "scripted-noop": NOOP_COMMANDS,
     "scripted-naive": NAIVE_COMMANDS,
+    "scripted-proc-samples": PROC_SAMPLES_COMMANDS,  # fixed procedure, no LLM (procedure.py)
+    "scripted-proc-gen": PROC_GEN_COMMANDS,
 }
 
 
