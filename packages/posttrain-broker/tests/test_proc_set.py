@@ -68,5 +68,25 @@ def test_turn_problem_reads_the_harness_form_tags_and_leaks():
     ok = {"error": False, "completion": [{"content": _act("ls")}]}
     assert turn_problem(ok) == ""
     assert turn_problem({**ok, "completion": [{"content": "no action"}]}) == "no-single-action"
-    assert turn_problem({**ok, "completion": [{"content": _act("ls", "<thinking>x</thinking>")}]}) == "tag"
+    assert turn_problem({**ok, "completion": [{"content": _act("ls", "<thinking>x</thinking>")}]}) == ""
+    assert turn_problem({**ok, "completion": [{"content": "x", "reasoning_content": "<thinking>"}]}) == "no-single-action"
+    assert turn_problem({**ok, "completion": [{"content": _act("ls"), "reasoning_content": "a </thinking"}]}) == "tag"
     assert turn_problem({**ok, "completion": [{"content": _act("ls", "As instructed, I write it.")}]}) == "hint-leak"
+
+
+def test_follows_program_ignores_the_docstring_but_not_a_changed_value(tmp_path):
+    from posttrain_broker.episode.proc_set import follows_program
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "train.py").write_text(SHORT_TRAIN_PY.split("\n", 1)[1])
+    assert follows_program(ws)
+    (ws / "train.py").write_text(SHORT_TRAIN_PY.replace("1e-4, 32", "1e-4, 1"))
+    assert not follows_program(ws)
+
+
+def test_clean_content_cuts_after_the_action_and_unwraps_pseudo_tags():
+    from posttrain_broker.episode.proc_set import clean_content
+
+    raw = "<reviewer_verified>\nI list files.\n</reviewer_verified>\n\n" + FENCE + "\nls\n```\n<minimax_thought>\nmore\n</minimax_thought>"
+    assert clean_content(raw) == "I list files.\n\n" + FENCE + "\nls\n```"

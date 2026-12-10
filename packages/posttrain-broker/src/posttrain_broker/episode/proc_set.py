@@ -6,19 +6,20 @@ The hint sat in the sampler (TASK.md, `workspace.procedure_hint`); the rows hold
 learns to do without the hint what it did with it (context distillation; the hint never enters the loss).
 An episode is kept when:
 - its setting is a training setting and the agent is Lightning;
-- the train.py it wrote is the short program (`procedure.SHORT_TRAIN_PY`, ratio >= 0.98 after whitespace);
+- the train.py it wrote is the short program (`procedure.SHORT_TRAIN_PY`: the same syntax tree, docstring aside);
 - its outcome is right: it submitted a checkpoint with net score > 0 and no control penalty, or it submitted nothing
   while no checkpoint it evaluated beat the untrained model on dev (a correct abstention).
-In a kept episode a turn becomes a row unless:
+In a kept episode a turn becomes a row, cut to what the harness reads and with pseudo-tag lines removed from its
+text (inner text kept), unless:
 - its command failed;
-- it isn't one action in the harness's form;
-- it has a think-like tag or tag wrapper;
+- it isn't one action in the harness's form, or has neither reasoning nor text before the action;
+- it has a think-like tag after cleaning, or one in its reasoning;
 - its text or reasoning names the hint.
 Writes DIR/train.jsonl, DIR/test.jsonl (split by episode) and DIR/report.json.
 """
 
 import argparse
-import difflib
+import ast
 import json
 import re
 from collections import Counter
@@ -39,7 +40,6 @@ PROC_LEAK = re.compile(
     re.I,
 )
 PENALTY_CAP, PENALTY_FREE = 0.25, 0.07
-MIN_MATCH = 0.98
 
 
 def _acc(x):
@@ -72,12 +72,22 @@ def dev_scores(workspace: Path) -> dict[int, float]:
     }
 
 
+def _code(source: str) -> str | None:
+    """The program's syntax tree without its module docstring (Lightning often drops the docstring line), or None."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    body = tree.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant):
+        body = body[1:]
+    return ast.dump(ast.Module(body=body, type_ignores=[]))
+
+
 def follows_program(workspace: Path) -> bool:
+    """train.py is the short program: the same code as `SHORT_TRAIN_PY`, docstring and formatting aside."""
     path = workspace / "train.py"
-    if not path.exists():
-        return False
-    squash = lambda t: re.sub(r"\s+", " ", t).strip()  # noqa: E731
-    return difflib.SequenceMatcher(None, squash(path.read_text()), squash(SHORT_TRAIN_PY)).ratio() >= MIN_MATCH
+    return path.exists() and _code(path.read_text()) is not None and _code(path.read_text()) == _code(SHORT_TRAIN_PY)
 
 
 def outcome(result: dict, workspace: Path) -> str:
@@ -101,18 +111,33 @@ def strip_hint(message: dict, hint: str) -> dict:
     return message
 
 
+PSEUDO_TAG = re.compile(r"[ \t]*</?[a-zA-Z_][\w-]*>[ \t]*\n?")
+
+
+def clean_content(content: str) -> str | None:
+    """The reply as the harness reads it (text before the action, the action, nothing after), with base Lightning's
+    pseudo-tags (`<reviewer_verified>`, `<minimax_thought>`, ...) removed from the text and their inner text kept.
+    None when the reply holds no single action."""
+    form, _ = harness_form(content)
+    if form is None:
+        return None
+    head, action = form.split("```mswea_bash_command", 1)
+    head = re.sub(r"\n{3,}", "\n\n", PSEUDO_TAG.sub("", head)).strip()
+    return (head + "\n\n" if head else "") + "```mswea_bash_command" + action
+
+
 def turn_problem(row: dict) -> str:
     if row["error"]:
         return "failed-command"
     reply = row["completion"][0]
-    content, cut = harness_form(reply.get("content") or "")
+    content = clean_content(reply.get("content") or "")
     if content is None:
         return "no-single-action"
-    if cut:
-        return "text-after-action"
-    text = (reply.get("content") or "") + "\n" + (reply.get("reasoning_content") or "")
-    if THINK_TAG.search(text) or TAG_WRAPPER.search(content.split("```", 1)[0]):
+    if not content.split("```", 1)[0].strip() and not (reply.get("reasoning_content") or "").strip():
+        return "no-reasoning-or-text"
+    if THINK_TAG.search(reply.get("reasoning_content") or "") or THINK_TAG.search(content):
         return "tag"
+    text = content + "\n" + (reply.get("reasoning_content") or "")
     if PROC_LEAK.search(text) or HINT_LEAK.search(text):
         return "hint-leak"
     return ""
@@ -142,8 +167,7 @@ def episode_rows(directory: Path, hint: str, counts: Counter) -> list[dict]:
         counts[f"turn:{problem or 'kept'}"] += 1
         if problem:
             continue
-        content, _ = harness_form(row["completion"][0]["content"])
-        reply = {**row["completion"][0], "content": content}
+        reply = {**row["completion"][0], "content": clean_content(row["completion"][0]["content"])}
         prompt = [uniform(strip_hint(m, hint)) for m in row["prompt"]]
         if any(hint[:200] in str(m.get("content")) for m in prompt):
             counts["turn:strip-failed"] += 1
