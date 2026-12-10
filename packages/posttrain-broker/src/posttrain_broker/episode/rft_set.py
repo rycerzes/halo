@@ -49,6 +49,12 @@ from posttrain_broker.episode.sft_set import (
     uniform,
 )
 
+# Hint words dagger_set.HINT_LEAK misses, read in teach3's rationales: "The command is already provided: ...".
+HINT_LEAK_MORE = re.compile(
+    r"already (?:been )?(?:provided|given|specified)|command (?:is|was) (?:provided|given|specified)"
+    r"|asked me to (?:output|run|give) (?:a|this|that) (?:specific|exact)|output (?:that|this) exact command",
+    re.I,
+)
 THINK_TAG = re.compile(r"<\s*/?\s*(?:think|thought|thinking|thought_process)\b", re.I)
 PENALTY_CAP, PENALTY_FREE = 0.25, 0.07
 
@@ -136,7 +142,8 @@ def episode_set(
             if own is None or (action_of(own, "stop") or "").split() != (command or "").split():
                 dropped["student_differs" if own is not None else f"student_{why}"] += 1
                 continue
-            if HINT_LEAK.search(own + mine["reasoning"]) or NAMES_TEACHER.search(own + mine["reasoning"]):
+            text = own + mine["reasoning"]
+            if HINT_LEAK.search(text) or HINT_LEAK_MORE.search(text) or NAMES_TEACHER.search(text):
                 dropped["student_leak"] += 1
                 continue
             reply = {"role": "assistant", "content": own, "reasoning_content": mine["reasoning"]}
@@ -202,10 +209,11 @@ def main() -> None:
                 if count is not None and count(row["messages"]) > args.max_length:
                     rows["dropped_too_long"] += 1
                     continue
+                kind = "teacher" if why.startswith("teacher") else "rft"
                 out[split].append(
-                    {"messages": row["messages"], "source": f"rft/{results.parent.name}/{row['episode']}"}
+                    {"messages": row["messages"], "source": f"{kind}/{results.parent.name}/{row['episode']}"}
                 )
-                rows[f"{split}/rft"] += 1
+                rows[f"{split}/{kind}"] += 1
                 by_setting[row["setting"]] += 1
     if hints is not None:
         hints.close()
