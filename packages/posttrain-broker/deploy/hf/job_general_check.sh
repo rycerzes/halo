@@ -2,7 +2,8 @@
 # General-capability check on HF Jobs, inside the judges' vLLM image (public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0),
 # one H200: serve each model with serve_policy.sh's flags (plus tool calling) and run general_check.py against it.
 # Env: RUN_NAME, ARMS (space-separated, in order: "base" and/or an Azure folder such as proc2-sft1/checkpoint-190),
-#   AZ_CONTAINER_URL, GC_B64 (general_check.py), LIMIT (items per area, 0 = all), AREAS (default all four).
+#   AZ_CONTAINER_URL, GC_B64 (general_check.py), LIMIT (items per area, 0 = all), AREAS (default all four),
+#   MAX_TOKENS (reply cap, default 32768: the pilot cut 2 of 80 thinking replies at 16384).
 # Secrets: AZ_SAS (container SAS with read, write and list; no leading ?), HF_TOKEN (optional).
 # Results go to $AZ_CONTAINER_URL/general-check/$RUN_NAME/<arm>/ every 5 minutes and at the end of each arm.
 set -u
@@ -49,7 +50,7 @@ for ARM in $ARMS; do
   echo "$ARM server up after $(( $(date +%s) - t0 )) s" | tee -a "$W/out/exit.txt"
   s0=$(date +%s)
   "$W/venv/bin/python" -I "$W/general_check.py" run --base-url http://127.0.0.1:8000/v1 --model lightning \
-    --out "$W/out/$name" --limit "${LIMIT:-0}" --areas ${AREAS:-ifeval mmlu_pro gsm8k bfcl} 2>&1 \
+    --out "$W/out/$name" --limit "${LIMIT:-0}" --max-tokens "${MAX_TOKENS:-32768}" --areas ${AREAS:-ifeval mmlu_pro gsm8k bfcl} 2>&1 \
     | grep -v -i -E 'warn|nltk' | tee "$W/out/$name/run.log" | tail -n 40
   echo "$ARM run seconds $(( $(date +%s) - s0 ))" | tee -a "$W/out/exit.txt"
   kill $vpid; wait $vpid 2>/dev/null
