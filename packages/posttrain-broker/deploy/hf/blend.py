@@ -50,9 +50,9 @@ def main(base_dir: str, tuned_dir: str, out_dir: str, alpha: float) -> None:
         print(f"{shard}: {len(tensors)} tensors, {time.time() - t0:.0f}s", flush=True)
     (out / "model.safetensors.index.json").write_text(json.dumps(tuned_index, indent=2))
     for p in tuned.iterdir():
-        if p.is_file() and not p.name.startswith("model-") and p.name != "model.safetensors.index.json":
-            if p.suffix in {".json", ".jinja", ".txt", ".model", ".py"} and "trainer_state" not in p.name:
-                shutil.copy2(p, out / p.name)
+        keep = p.suffix in {".json", ".jinja", ".txt", ".model", ".py"} and "trainer_state" not in p.name
+        if keep and p.is_file() and not p.name.startswith("model-") and p.name != "model.safetensors.index.json":
+            shutil.copy2(p, out / p.name)
     print(
         f"alpha {alpha}: {len(tuned_index['weight_map'])} tensors, {changed} differ from base, {time.time() - t0:.0f}s"
     )
