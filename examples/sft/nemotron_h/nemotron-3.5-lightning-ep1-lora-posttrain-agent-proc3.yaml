@@ -16,10 +16,9 @@ moe_balancing: bias_update
 
 # --- Dataset ---
 dataset:
-- rycerzes/halo-lightning-agent-procedure:proc2
-- rycerzes/halo-lightning-agent-procedure:tools1
+- rycerzes/halo-lightning-agent-procedure:proc3              # proc2 and tools1 rows in one file: one messages type
 conversation_field: messages
-tools_field: tools                    # tools1 rows carry their tool schemas (JSON text); proc2 rows render toolless
+tools_field: tools                    # tool rows carry their schemas (JSON text); proc2 rows hold null and render toolless
 train_on_last_assistant_only: true    # one reply per row; earlier replies in the row are context
 
 # --- Parallelism & MoE precision ---
