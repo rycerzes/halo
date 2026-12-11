@@ -245,7 +245,10 @@ def cmd_run(args):
     Path(args.out).mkdir(parents=True, exist_ok=True)
     client = AsyncOpenAI(base_url=args.base_url, api_key=args.api_key, timeout=3600, max_retries=0)
     for area in args.areas:
-        asyncio.run(run_area(area, args, client))
+        try:
+            asyncio.run(run_area(area, args, client))
+        except Exception as e:  # noqa: BLE001  (one area failing must not stop the others)
+            print(f"[{area}] FAILED: {e!r}", flush=True)
     print(json.dumps(summarize(Path(args.out)), indent=1))
 
 
