@@ -6,8 +6,8 @@ rows so the agent keeps the model's tool use (notes `measurements/general-check.
 A row is the xLAM prompt, the tool schemas sent with it (`tools`, JSON text) and Lightning's own reply: its reasoning
 (`reasoning_content`), its visible text and its calls (`tool_calls`, arguments as JSON text, which Halo parses into the
 mapping Lightning's template writes). Only replies whose calls equal the reference are kept. Rows are drawn by the
-number of calls so multi-call replies, the habit the procedure rows damaged, stay well represented: all kept replies
-with 2+ calls first, then 1-call replies to fill. Writes OUT_DIR/{train,test}.jsonl and summary.json.
+number of calls: 40% one-call replies (one call when one is asked, against the duplicated calls proc2-sft1 makes) and
+60% with 2+ calls (the parallel calls it drops). Writes OUT_DIR/{train,test}.jsonl and summary.json.
 """
 
 # ruff: noqa: T201  (a CLI prints its summary)
@@ -30,6 +30,7 @@ def main() -> None:
     p.add_argument("--rows", type=int, default=776)
     p.add_argument("--test", type=int, default=40)
     p.add_argument("--max-reasoning-chars", type=int, default=12000)
+    p.add_argument("--single-share", type=float, default=0.4, help="share of rows with one call (the rest have 2+)")
     a = p.parse_args()
 
     items = {it["id"]: it for it in gc.items_xlam()}
@@ -50,7 +51,9 @@ def main() -> None:
     rng.shuffle(kept)
     multi = [r for r in kept if len(r["tool_calls"]) > 1]
     single = [r for r in kept if len(r["tool_calls"]) == 1]
-    chosen = (multi + single)[: a.rows + a.test]
+    n = a.rows + a.test
+    n_single = min(len(single), round(n * a.single_share))
+    chosen = single[:n_single] + multi[: n - n_single]
     rng.shuffle(chosen)
 
     def row(r):
