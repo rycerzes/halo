@@ -3,7 +3,9 @@
 # The app scales to zero after 30 idle minutes (training state is lost then: finish an episode batch first) and
 # takes a few minutes to cold start. A fresh TuFT key is generated per launch; the URL and the key are appended to
 # <env-file> (keep it out of git) as TUFT_URL_<APP> / TUFT_KEY_<APP> (APP upper-cased, - as _). MAX_LORAS (default
-# 32) caps the adapters the server holds at once: each concurrent episode can hold several. Needs a logged-in az CLI.
+# 32) caps the adapters the server holds at once: each concurrent episode can hold several. WORKLOAD_PROFILE (default
+# gpu-a100, the serverless A100 profile, 2 at a time per environment) can name a dedicated A100 profile instead.
+# Needs a logged-in az CLI.
 set -euo pipefail
 RG=${1:?resource group}
 ENV_NAME=${2:?container apps environment}
@@ -18,6 +20,7 @@ export TUFT_KEY=$key
 # in the template forces a new revision whenever the key changes.
 export KEY_ID=$(printf '%s' "$key" | shasum -a 256 | cut -c1-12)
 MAX_LORAS=${MAX_LORAS:-32}
+export WORKLOAD_PROFILE=${WORKLOAD_PROFILE:-gpu-a100}
 export CONFIG_B64=$( { sed -e "s#Qwen/Qwen3-0.6B#$MODEL#g" -e "s#max_loras: 8#max_loras: $MAX_LORAS#" "$here/tuft_bench_config.yaml"; printf 'authorized_users:\n  %s: posttrain-broker\n' "$key"; } | base64 | tr -d '\n')
 export ENTRY_B64=$(base64 < "$here/tuft_service_entry.sh" | tr -d '\n')
 export ENV_ID=$(az containerapp env show -g "$RG" -n "$ENV_NAME" --query id -o tsv)
@@ -33,7 +36,7 @@ spec = {
     "location": env["LOCATION"],
     "properties": {
         "environmentId": env["ENV_ID"],
-        "workloadProfileName": "gpu-a100",
+        "workloadProfileName": env["WORKLOAD_PROFILE"],
         "configuration": {
             "activeRevisionsMode": "Single",
             "ingress": {"external": True, "targetPort": 10610, "transport": "auto", "allowInsecure": False},
