@@ -16,9 +16,12 @@ sync_out() { "$AZ" copy "$W/out/*" "$DEST/?$AZ_SAS" --recursive --overwrite=true
 
 # The runner's own venv, so vLLM's environment is left as the judges have it.
 curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL=/tmp/uvbin sh > /dev/null 2>&1
+# bfcl-eval holds numpy below 2, which pyarrow 24 (wanted by datasets 5.2) cannot import; pyarrow 19 reads the same
+# files, so it is swapped in after the resolve (the environment the scorers were checked in).
 /tmp/uvbin/uv venv -q -p 3.12 "$W/venv" && /tmp/uvbin/uv pip install -q -p "$W/venv/bin/python" \
-  openai==3.66.0 datasets==5.2.0 "lm-eval[ifeval]==0.4.13" bfcl-eval==2026.3.23 soundfile==0.14.0 pyarrow==19.0.1 \
-  numpy==1.26.4 > "$W/out/pip.log" 2>&1
+  openai==3.66.0 datasets==5.2.0 "lm-eval[ifeval]==0.4.13" bfcl-eval==2026.3.23 soundfile==0.14.0 \
+  > "$W/out/pip.log" 2>&1 && /tmp/uvbin/uv pip install -q -p "$W/venv/bin/python" pyarrow==19.0.1 >> "$W/out/pip.log" 2>&1 \
+  && "$W/venv/bin/python" -I -c "import datasets, pyarrow, numpy, bfcl_eval, lm_eval; print(datasets.__version__, pyarrow.__version__, numpy.__version__)" >> "$W/out/pip.log" 2>&1
 echo "runner venv exit $?" | tee -a "$W/out/exit.txt"
 
 ( while sleep 300; do sync_out; done ) &
