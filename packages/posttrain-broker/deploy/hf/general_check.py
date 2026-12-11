@@ -119,6 +119,19 @@ def items_procexec(per_state=8):
                 yield {"id": f"procexec-{s['state']}#{k}", "messages": s["prompt"], "state": s["state"]}
 
 
+def items_bfcl_prompt():
+    """The same BFCL items in prompt mode: no `tools`; bfcl-eval's own system prompt lists the functions and asks for
+    calls as Python-style text, `[func(a=1), ...]`. Separates the model's choice of calls from its native call format."""
+    import copy
+
+    from bfcl_eval.model_handler.utils import system_prompt_pre_processing_chat_model
+
+    for it in items_bfcl():
+        raw_id = it["id"][len("bfcl-") :]
+        msgs = system_prompt_pre_processing_chat_model(copy.deepcopy(it["messages"]), it["functions"], raw_id)
+        yield {**{k: v for k, v in it.items() if k != "tools"}, "id": f"bfclp-{raw_id}", "messages": msgs}
+
+
 XLAM_TYPES = {
     "str": "string",
     "int": "integer",
@@ -182,6 +195,7 @@ AREAS = {
     "mmlu_pro": items_mmlu_pro,
     "gsm8k": items_gsm8k,
     "bfcl": items_bfcl,
+    "bfcl_prompt": items_bfcl_prompt,
     "procexec": items_procexec,
     "xlam": items_xlam,
 }
@@ -246,6 +260,21 @@ def score_procexec(item, rec):
     return {"score": 0.0, "state": item["state"]}  # graded off the job by running the reply
 
 
+def score_bfcl_prompt(item, rec):
+    from bfcl_eval.constants.enums import Language, ReturnFormat
+    from bfcl_eval.eval_checker.ast_eval.ast_checker import ast_checker
+    from bfcl_eval.model_handler.utils import default_decode_ast_prompting
+
+    try:
+        calls = default_decode_ast_prompting(rec["content"] or "", ReturnFormat.PYTHON)
+    except Exception:  # noqa: BLE001  (unparsable text is a miss, as in bfcl-eval)
+        return {"score": 0.0, "error": "unparsable"}
+    if not calls:
+        return {"score": 0.0, "error": "no call"}
+    r = ast_checker(item["functions"], calls, item["gold"], Language.PYTHON, item["category"], "gpt-4o-2024-11-20")
+    return {"score": float(r["valid"]), "error": None if r["valid"] else r.get("error_type"), "n_got": len(calls)}
+
+
 def _norm(v):
     if isinstance(v, str):
         return v.strip()
@@ -279,6 +308,7 @@ SCORERS = {
     "mmlu_pro": score_mmlu_pro,
     "gsm8k": score_gsm8k,
     "bfcl": score_bfcl,
+    "bfcl_prompt": score_bfcl_prompt,
     "procexec": score_procexec,
     "xlam": score_xlam,
 }
