@@ -27,6 +27,13 @@ curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL=/tmp/uvbin
   && "$W/venv/bin/python" -I -c "import datasets, pyarrow, numpy, bfcl_eval, lm_eval; print(datasets.__version__, pyarrow.__version__, numpy.__version__)" >> "$W/out/pip.log" 2>&1
 echo "runner venv exit $?" | tee -a "$W/out/exit.txt"
 
+# PROCEXEC_AZ: an Azure path to the procedure-execution check's states.jsonl, for arms that run area procexec.
+if [ -n "${PROCEXEC_AZ:-}" ]; then
+  "$AZ" copy "$AZ_CONTAINER_URL/$PROCEXEC_AZ?$AZ_SAS" "$W/procexec_states.jsonl" --log-level=ERROR > /dev/null 2>&1
+  export PROCEXEC_STATES="$W/procexec_states.jsonl"
+  echo "procexec states: $(wc -l < "$PROCEXEC_STATES")" | tee -a "$W/out/exit.txt"
+fi
+
 ( while sleep 300; do sync_out; done ) &
 syncer=$!
 

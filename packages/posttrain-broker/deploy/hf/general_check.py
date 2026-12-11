@@ -107,7 +107,25 @@ def items_bfcl():
             }
 
 
-AREAS = {"ifeval": items_ifeval, "mmlu_pro": items_mmlu_pro, "gsm8k": items_gsm8k, "bfcl": items_bfcl}
+def items_procexec(per_state=8):
+    """The procedure-execution check's launch states (notes `measurements/proc-collect.md`): PROCEXEC_STATES is a
+    states.jsonl ({state, setting, prompt}); 8 replies each. Graded off the job by exec_grade_short.py (notes repo)."""
+    import os
+
+    for line in Path(os.environ["PROCEXEC_STATES"]).read_text().splitlines():
+        if line.strip():
+            s = json.loads(line)
+            for k in range(per_state):
+                yield {"id": f"procexec-{s['state']}#{k}", "messages": s["prompt"], "state": s["state"]}
+
+
+AREAS = {
+    "ifeval": items_ifeval,
+    "mmlu_pro": items_mmlu_pro,
+    "gsm8k": items_gsm8k,
+    "bfcl": items_bfcl,
+    "procexec": items_procexec,
+}
 
 
 # ---------------------------------------------------------------- scoring
@@ -165,7 +183,17 @@ def score_bfcl(item, rec):
     return {"score": float(r["valid"]), "error": None if r["valid"] else r.get("error_type")}
 
 
-SCORERS = {"ifeval": score_ifeval, "mmlu_pro": score_mmlu_pro, "gsm8k": score_gsm8k, "bfcl": score_bfcl}
+def score_procexec(item, rec):
+    return {"score": 0.0, "state": item["state"]}  # graded off the job by running the reply
+
+
+SCORERS = {
+    "ifeval": score_ifeval,
+    "mmlu_pro": score_mmlu_pro,
+    "gsm8k": score_gsm8k,
+    "bfcl": score_bfcl,
+    "procexec": score_procexec,
+}
 
 
 # ---------------------------------------------------------------- run
@@ -265,6 +293,8 @@ def load(d, area):
 def summarize(d):
     s = {}
     for area in AREAS:
+        if area == "procexec":
+            continue
         rs = list(load(d, area).values())
         if not rs:
             continue
@@ -283,7 +313,7 @@ def summarize(d):
 def cmd_compare(args):
     rng = random.Random(SEED)
     report = {}
-    for area in AREAS:
+    for area in [a for a in AREAS if a != "procexec"]:
         a, b = load(args.base, area), load(args.candidate, area)
         ids = sorted(set(a) & set(b))
         if not ids:
@@ -312,7 +342,7 @@ def main():
     r.add_argument("--api-key", default="EMPTY")
     r.add_argument("--model", default="lightning")
     r.add_argument("--out", required=True)
-    r.add_argument("--areas", nargs="+", default=list(AREAS), choices=list(AREAS))
+    r.add_argument("--areas", nargs="+", default=[a for a in AREAS if a != "procexec"], choices=list(AREAS))
     r.add_argument("--limit", type=int, default=0, help="items per area (pilot); 0 = all")
     r.add_argument("--concurrency", type=int, default=128)
     r.add_argument("--max-tokens", type=int, default=16384)
