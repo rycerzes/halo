@@ -119,12 +119,71 @@ def items_procexec(per_state=8):
                 yield {"id": f"procexec-{s['state']}#{k}", "messages": s["prompt"], "state": s["state"]}
 
 
+XLAM_TYPES = {
+    "str": "string",
+    "int": "integer",
+    "float": "number",
+    "bool": "boolean",
+    "list": "array",
+    "dict": "object",
+}
+
+
+def _xlam_tool(tool):
+    props, required = {}, []
+    for name, spec in (tool.get("parameters") or {}).items():
+        raw = str(spec.get("type", "str"))
+        base = raw.split(",")[0].strip().lower()
+        base = "list" if base.startswith(("list", "tuple", "set")) else "dict" if base.startswith("dict") else base
+        props[name] = {"type": XLAM_TYPES.get(base, "string"), "description": spec.get("description", "")}
+        if "default" in spec and spec["default"] not in (None, ""):
+            props[name]["description"] += f" Default: {spec['default']}."
+        if "optional" not in raw.lower() and "default" not in spec:
+            required.append(name)
+    fn = {
+        "name": tool["name"],
+        "description": tool.get("description", ""),
+        "parameters": {"type": "object", "properties": props},
+    }
+    if required:
+        fn["parameters"]["required"] = required
+    return {"type": "function", "function": fn}
+
+
+def items_xlam(per_count=(900, 900, 400, 200)):
+    """Salesforce/xlam-function-calling-60k (gated, CC-BY-4.0): base Lightning's correct native tool calls become SFT
+    rows. Drawn by the number of reference calls (1, 2, 3, 4+), with a fixed seed; reasoning kept for the rows."""
+    from huggingface_hub import hf_hub_download
+
+    rows = json.loads(
+        Path(
+            hf_hub_download(
+                "Salesforce/xlam-function-calling-60k", "xlam_function_calling_60k.json", repo_type="dataset"
+            )
+        ).read_text()
+    )
+    by_n = {}
+    for r in rows:
+        by_n.setdefault(min(len(json.loads(r["answers"])), 4), []).append(r)
+    rng = random.Random(SEED)
+    for n, want in zip((1, 2, 3, 4), per_count, strict=True):
+        for r in rng.sample(by_n[n], min(want, len(by_n[n]))):
+            yield {
+                "id": f"xlam-{r['id']}",
+                "messages": [{"role": "user", "content": r["query"]}],
+                "tools": [_xlam_tool(x) for x in json.loads(r["tools"])],
+                "gold": json.loads(r["answers"]),
+                "keep_reasoning": True,
+            }
+
+
 AREAS = {
     "ifeval": items_ifeval,
     "mmlu_pro": items_mmlu_pro,
     "gsm8k": items_gsm8k,
     "bfcl": items_bfcl,
     "procexec": items_procexec,
+    "xlam": items_xlam,
 }
 
 
@@ -187,12 +246,41 @@ def score_procexec(item, rec):
     return {"score": 0.0, "state": item["state"]}  # graded off the job by running the reply
 
 
+def _norm(v):
+    if isinstance(v, str):
+        return v.strip()
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, list):
+        return [_norm(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _norm(x) for k, x in v.items()}
+    return v
+
+
+def score_xlam(item, rec):
+    """1 when the reply's calls equal the reference calls as a multiset (names, and arguments after stripping strings
+    and reading numbers as floats), else 0."""
+    try:
+        got = [
+            (c["name"], json.dumps(_norm(json.loads(c["arguments"] or "{}")), sort_keys=True))
+            for c in rec.get("tool_calls") or []
+        ]
+    except json.JSONDecodeError:
+        return {"score": 0.0, "error": "arguments not JSON"}
+    want = [(c["name"], json.dumps(_norm(c["arguments"]), sort_keys=True)) for c in item["gold"]]
+    return {"score": float(sorted(got) == sorted(want)), "n_gold": len(want), "n_got": len(got)}
+
+
 SCORERS = {
     "ifeval": score_ifeval,
     "mmlu_pro": score_mmlu_pro,
     "gsm8k": score_gsm8k,
     "bfcl": score_bfcl,
     "procexec": score_procexec,
+    "xlam": score_xlam,
 }
 
 
@@ -225,6 +313,7 @@ async def ask(client, model, item, max_tokens, sem):
     return {
         "id": item["id"],
         "content": msg.content,
+        **({"reasoning": reasoning} if item.get("keep_reasoning") else {}),
         "reasoning_chars": len(reasoning),
         "tool_calls": [{"name": t.function.name, "arguments": t.function.arguments} for t in (msg.tool_calls or [])],
         "finish_reason": ch.finish_reason,
@@ -293,7 +382,7 @@ def load(d, area):
 def summarize(d):
     s = {}
     for area in AREAS:
-        if area == "procexec":
+        if area in ("procexec", "xlam"):
             continue
         rs = list(load(d, area).values())
         if not rs:
@@ -313,7 +402,7 @@ def summarize(d):
 def cmd_compare(args):
     rng = random.Random(SEED)
     report = {}
-    for area in [a for a in AREAS if a != "procexec"]:
+    for area in [a for a in AREAS if a not in ("procexec", "xlam")]:
         a, b = load(args.base, area), load(args.candidate, area)
         ids = sorted(set(a) & set(b))
         if not ids:
@@ -342,7 +431,9 @@ def main():
     r.add_argument("--api-key", default="EMPTY")
     r.add_argument("--model", default="lightning")
     r.add_argument("--out", required=True)
-    r.add_argument("--areas", nargs="+", default=[a for a in AREAS if a != "procexec"], choices=list(AREAS))
+    r.add_argument(
+        "--areas", nargs="+", default=[a for a in AREAS if a not in ("procexec", "xlam")], choices=list(AREAS)
+    )
     r.add_argument("--limit", type=int, default=0, help="items per area (pilot); 0 = all")
     r.add_argument("--concurrency", type=int, default=128)
     r.add_argument("--max-tokens", type=int, default=16384)
