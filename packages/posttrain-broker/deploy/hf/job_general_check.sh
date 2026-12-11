@@ -51,7 +51,7 @@ for ARM in $ARMS; do
   s0=$(date +%s)
   "$W/venv/bin/python" -I "$W/general_check.py" run --base-url http://127.0.0.1:8000/v1 --model lightning \
     --out "$W/out/$name" --limit "${LIMIT:-0}" --max-tokens "${MAX_TOKENS:-32768}" --areas ${AREAS:-ifeval mmlu_pro gsm8k bfcl} 2>&1 \
-    | grep -v -i -E 'warn|nltk' | tee "$W/out/$name/run.log" | tail -n 40
+    | grep --line-buffered -v -i -E 'warn|nltk' | tee "$W/out/$name/run.log" | tail -n 40
   echo "$ARM run seconds $(( $(date +%s) - s0 ))" | tee -a "$W/out/exit.txt"
   kill $vpid; wait $vpid 2>/dev/null
   [ "$ARM" != base ] && rm -rf /tmp/model
