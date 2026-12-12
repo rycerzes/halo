@@ -9,9 +9,9 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
 - Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
 - Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Best-use tracks: modal, nebius, baseten, white-circle
+- Team lead: @rycerzes
+- Branch of the public fork that holds the final code: work
 
 ## What changed and why
 
@@ -48,7 +48,12 @@ on Modal under the judges' keys.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Halo 1.3.0; TuFT 0.2.2 (agentscope-ai/TuFT); mini-swe-agent 2.4.6; the Tinker Python SDK 0.25 and its API
+reference; Qwen/Qwen3-0.6B; bubblewrap; Salesforce/xlam-function-calling-60k (CC-BY-4.0); bfcl-eval 2026.3.23; lm-eval
+0.4.13 with google/IFEval, TIGER-Lab/MMLU-Pro and openai/gsm8k. Partner platforms: Modal (the eval's TuFT servers and
+sandboxes; collection and gates), Nebius Token Factory (Kimi-K3.1-Pro and base Lightning episodes), Baseten (Nemotron 3
+Ultra labels in the DAgger rounds), White Circle (policy verdicts in the reward of the offline GRPO round, which is not
+in the submitted model).
 
 ## Limits
 

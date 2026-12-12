@@ -28,7 +28,7 @@ track: "ft-nemotron"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal", "nebius", "baseten", "white-circle"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
 title: "Nemotron 3.5 Lightning learns to post-train a small model: SFT on its own procedure-following episodes"
@@ -133,7 +133,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "modal: the judged eval runs TuFT (B200) and every episode's sandbox (CPU, no outbound network) as Modal Sandboxes under the judges' keys (packages/posttrain-broker/src/posttrain_broker/episode/remote.py, remote_tuft.py); the training episodes (proc1, proc2) and the gates ran on Modal B200 (deploy/modal/eval_smoke.py). nebius: Token Factory served Kimi-K3.1-Pro (teacher episodes for the early SFT rounds, and the frontier comparison) and base Lightning episodes. baseten: Model APIs served Nemotron 3 Ultra to relabel agent states in the DAgger rounds (not in the final data). white-circle: White Circle policies scored the submit decisions in agent trajectories, and its verdicts were part of the reward of our offline GRPO (PivotRL) round in Halo; that round did not beat its starting model, so it is not in the submitted model."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -162,14 +162,27 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on:
+  - "Halo 1.3.0 (whitecircle/halo): LoRA SFT and offline GRPO for Nemotron-H, its vLLM and training images"
+  - "TuFT 0.2.2 (agentscope-ai/TuFT): the Tinker-compatible training server the agent trains Qwen3-0.6B through"
+  - "mini-swe-agent 2.4.6 (SWE-agent/mini-swe-agent): the agent harness, with its text-based prompt and action format"
+  - "Tinker Python SDK 0.25 and its API reference (Thinking Machines): the agent's training API and the docs in its workspace"
+  - "Qwen/Qwen3-0.6B: the model the agent trains"
+  - "bubblewrap (containers/bubblewrap): the per-command sandbox in our collection runs"
+  - "Salesforce/xlam-function-calling-60k (CC-BY-4.0): prompts and tool schemas of the tool rows"
+  - "bfcl-eval 2026.3.23 (ShishirPatil/gorilla): BFCL v4 data and AST checker in our general check"
+  - "lm-eval 0.4.13 (EleutherAI/lm-evaluation-harness): IFEval checker; datasets google/IFEval, TIGER-Lab/MMLU-Pro, openai/gsm8k in our general check"
+                    # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
+agents:
+  - {name: "Claude Code", model: "Claude Opus, DeepSeek, GLM-5.4"}
+  - {name: "OpenCode", model: "Claude Opus, DeepSeek, GLM-5.4"}
+                    # coding agents used: - {name: "Claude Code", model: "..."}
 notes: "The eval needs the policy served first, on GPU 0 in the Halo vLLM image (vllm-0.32.0-1.3.0): base model: bash packages/posttrain-broker/deploy/judge/serve_policy.sh ; trained model: bash packages/posttrain-broker/deploy/judge/serve_policy.sh rycerzes/halo-nemotron-3.5-lightning-posttrain-agent main . eval_modal.sh then runs with MODAL_TOKEN_ID and MODAL_TOKEN_SECRET in the environment: TuFT servers (B200) and each episode's sandbox (CPU, no outbound network) run on Modal under those keys; the hidden split and grader stay on the node. One judge seed = 2 episodes per setting (14); base Lightning took 40.2 min for one seed including start-up. The training command is the two-stage retrain; a rerun from scratch matched both stages' training loss within 0.004 per step (notes: measurements/retrain-check.md). Our headline pairs ran in our Azure layout (A100 TuFT, bwrap); the Modal point in result.points is the judged layout."           # free form: anything else the judges should know
 limitations: "One training seed; the gain is measured on 42-pair runs (seeds 9101-9106, and 8002 in the judged layout for the stage-1 model), not on the judges' 3 seeds. The model runs one fixed procedure: on the held-out families it closes 0.38 of the gap to Kimi-K3.1-Pro against 0.77 on the training families, and cal_kind and st_kind gains are not significant. The general check uses public proxies (IFEval, MMLU-Pro, GSM8K, BFCL v4 non-live), not the judges' sets. Training time on B200 not measured (69 min on 1x H200). The eval costs Modal B200 time under the judges' keys."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
