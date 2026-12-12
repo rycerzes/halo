@@ -109,10 +109,13 @@ def test_publish_workspace_copies_into_an_existing_volume(tmp_path):
     (source / "TASK.md").write_text("task")
     (source / "bin" / "submit").write_text("#!/bin/sh")
     target = tmp_path / "volume"
-    target.mkdir()
+    (target / "old").mkdir(parents=True)
+    (target / "old" / "leftover.txt").write_text("previous episode")
+    (target / "stale.txt").write_text("previous episode")
     sidecar.publish_workspace(source, target, uid=os.getuid(), gid=os.getgid())
     assert (target / "TASK.md").read_text() == "task"
     assert (target / "bin" / "submit").exists()
+    assert sorted(p.name for p in target.iterdir()) == ["TASK.md", "bin"]  # an earlier run's files are gone
 
 
 def test_reward_numbers_are_numbers_with_reward_first():

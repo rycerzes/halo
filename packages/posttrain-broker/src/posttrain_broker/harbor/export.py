@@ -35,6 +35,7 @@ from posttrain_broker.episode.remote import (
     HF_HOME,
     PIN_DATE,
     SBX_PYTHON,
+    UV_VERSION,
     ModalSandboxEnvironment,
 )
 from posttrain_broker.episode.sandbox import memory_prelude
@@ -56,18 +57,19 @@ PLATFORM = "x86_64-manylinux_2_38"
 """The lock's target; `uv pip compile` writes every distribution's hash, so the same lock serves arm64 (checked Dec 12)."""
 LOCK_NOTE = (
     "Resolved on the exporting host by `uv pip compile` with UV_EXCLUDE_NEWER={pin} for Python 3.12 on {platform}, "
-    "as eval_modal.sh resolves the broker's install; installed with pip (uv's binary crashes under QEMU emulation)."
+    "as eval_modal.sh resolves the broker's install; installed by the same uv, hashes required."
 )
 
 MAIN_DOCKERFILE = f"""\
 FROM {BASE_IMAGE}
 RUN apt-get update && apt-get install -y --no-install-recommends procps ca-certificates \\
  && rm -rf /var/lib/apt/lists/* \\
+ && python3 -m pip install -q --no-cache-dir 'uv=={UV_VERSION}' \\
  && useradd -u {AGENT_UID} -m {AGENT_USER}
 COPY sandbox-requirements.txt sandbox-lock.txt /opt/pb/
 # sandbox-lock.txt: {LOCK_NOTE.format(pin=PIN_DATE, platform=PLATFORM)}
-RUN python3 -m venv /opt/pb/sbx \\
- && {SBX_PYTHON} -m pip install -q --no-cache-dir --require-hashes --no-deps -r /opt/pb/sandbox-lock.txt \\
+RUN uv venv -q --python $(command -v python3) /opt/pb/sbx \\
+ && uv pip install -q --python {SBX_PYTHON} --require-hashes --no-deps -r /opt/pb/sandbox-lock.txt \\
  && HF_HOME={HF_HOME} {SBX_PYTHON} -c "from transformers import AutoTokenizer; AutoTokenizer.from_pretrained('{BASE_MODEL}')"
 COPY bridge.py pbctl.py /opt/pb/
 RUN chmod -R go-w /opt/pb && mkdir -p /run/pb /run/pb-control {WORKSPACE} \\
@@ -78,14 +80,18 @@ WORKDIR {WORKSPACE}
 
 BROKER_DOCKERFILE = f"""\
 FROM {BASE_IMAGE}
+RUN python3 -m pip install -q --no-cache-dir 'uv=={UV_VERSION}'
 COPY broker-lock.txt *.whl /tmp/pb/
 # broker-lock.txt: {LOCK_NOTE.format(pin=PIN_DATE, platform=PLATFORM)} gcc only for packages without a wheel.
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \\
- && python3 -m pip install -q --no-cache-dir --require-hashes --no-deps -r /tmp/pb/broker-lock.txt \\
- && python3 -m pip install -q --no-cache-dir --no-deps /tmp/pb/*.whl \\
+ && uv pip install -q --system --require-hashes --no-deps -r /tmp/pb/broker-lock.txt \\
+ && uv pip install -q --system --no-deps /tmp/pb/*.whl \\
  && apt-get purge -y gcc libc6-dev && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* /tmp/pb
-RUN HF_HOME={HF_HOME} python3 -c "from transformers import AutoTokenizer; AutoTokenizer.from_pretrained('{BASE_MODEL}')"
-ENV HF_HOME={HF_HOME} HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1
+# The tokenizer, and what the task generators fetch when imported (reasoning_core loads tiktoken's o200k_base), so
+# the sidecar needs no network but TuFT's.
+RUN HF_HOME={HF_HOME} TIKTOKEN_CACHE_DIR=/opt/pb/tiktoken python3 -c "from transformers import AutoTokenizer; \\
+AutoTokenizer.from_pretrained('{BASE_MODEL}'); import posttrain_broker.tasks"
+ENV HF_HOME={HF_HOME} TIKTOKEN_CACHE_DIR=/opt/pb/tiktoken HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1
 CMD ["python3", "-m", "posttrain_broker.harbor.sidecar"]
 """
 

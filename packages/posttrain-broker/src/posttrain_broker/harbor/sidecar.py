@@ -138,9 +138,19 @@ def control_handler(control: Control) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+def empty(directory: Path) -> None:
+    """Remove what a volume holds from an earlier run: OpenEnv's Docker runs keep volumes, named after the task."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for entry in directory.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+
+
 def publish_workspace(source: Path, target: Path, uid: int = AGENT_UID, gid: int = AGENT_UID) -> None:
-    """Copy the built workspace into the (possibly empty, already mounted) shared volume, owned by the agent's user."""
-    target.mkdir(parents=True, exist_ok=True)
+    """Copy the built workspace into the emptied, already mounted shared volume, owned by the agent's user."""
+    empty(target)
     for entry in source.iterdir():
         destination = target / entry.name
         if entry.is_dir():
@@ -195,6 +205,8 @@ def main() -> None:
     tuft_api_key = os.environ.pop("TUFT_API_KEY", "")
     if not dry and not (tuft_url and tuft_api_key):
         raise SystemExit("TUFT_URL and TUFT_API_KEY are required (or PB_DRY_SCORING=1)")
+    for volume in (EPISODE / "sockets", CONTROL):  # before the session binds its sockets there
+        empty(volume)
     if dry:
         with dry_scoring():
             session = make_session(setting, seed, "http://tuft.invalid", "dry")
