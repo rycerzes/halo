@@ -8,7 +8,7 @@
 # before the rest. Checks file count and bytes against Azure, then the repo's file sizes against the local copy.
 set -euo pipefail
 : "${AZ_CONTAINER_URL:?}" "${CKPT_AZ:?}" "${REPO_ID:?}" "${HF_TOKEN:?}" "${AZ_SAS:?}"
-pip install -q "huggingface_hub[hf_xet]>=1.0"
+pip install -q "huggingface_hub[hf_xet]==2.1.1"  # 2.x: upload_folder splits and resumes large folders
 curl -sL https://aka.ms/downloadazcopy-v10-linux | tar xz -C /tmp
 AZ=$(ls /tmp/azcopy_linux_amd64_*/azcopy | head -1)
 df -h | sed -n '1p;/\/$/p;/data/p'
@@ -39,9 +39,9 @@ t = time.time()
 api.upload_file(path_or_fileobj=first, path_in_repo=first.name, repo_id=repo, commit_message=f"Add {first.name}")
 print(f"first shard {first.name} uploaded in {time.time() - t:.0f} s", flush=True)
 t = time.time()
-api.upload_large_folder(repo_id=repo, folder_path=m, repo_type="model")
+api.upload_folder(repo_id=repo, folder_path=m, commit_message="Add the merged checkpoint")
 print(f"rest uploaded in {time.time() - t:.0f} s", flush=True)
-files = [p for p in m.iterdir() if p.is_file()]  # upload_large_folder leaves a .cache folder
+files = [p for p in m.iterdir() if p.is_file()]  # skip any cache folder the upload leaves
 info = {f.path: f.size for f in api.get_paths_info(repo, [p.name for p in files], expand=True)}
 bad = [p.name for p in files if info.get(p.name) != p.stat().st_size]
 print(f"repo files checked: {len(info)}; size mismatches: {bad}")
