@@ -141,6 +141,10 @@ services:
     platform: linux/{platform}
     build:
       context: ./broker
+    # Its own networking, so Harbor's Docker egress control (which takes every service without one, not only
+    # `main`) leaves it out: the sidecar must reach TuFT while the agent's container has no network.
+    networks:
+      - default
     environment:
       PB_SETTING: {setting}
       PB_SEED: "{seed}"
