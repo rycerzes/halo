@@ -15,20 +15,36 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+We built an agent environment (`packages/posttrain-broker`) in which a model post-trains Qwen3-0.6B through a
+Tinker-compatible API (TuFT) in 30 minutes, scored on a hidden split minus a capped control-set penalty, and trained
+Nemotron 3.5 Lightning in it with Halo. Teacher SFT, DAgger, PivotRL, DPO and rejection-sampling SFT did not beat base
+Lightning. What did: a fixed, measured training procedure given as a hint during collection, then LoRA SFT on
+Lightning's own episodes with the hint stripped, and a short second LoRA on base Lightning's own correct tool calls to
+repair the native tool use the first stage cost. The trained model stays within 2 points of base on IFEval,
+MMLU-Pro, GSM8K and BFCL. Model: `rycerzes/halo-nemotron-3.5-lightning-posttrain-agent`; data:
+`rycerzes/halo-lightning-agent-procedure`.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Mean episode reward (hidden-split uplift of Qwen3-0.6B minus a capped control-set penalty), base Lightning −0.022,
+trained 0.080: +0.102, 95% CI [+0.067, +0.142], over 42 episodes per model paired by setting and episode seed (7
+settings, two of them held-out task families, × seeds 9101-9106). Agent: mini-swe-agent 2.4.6, bash only;
+temperature 1.0, top_p 0.95; models on vLLM 0.32.0 on 1× H200, TuFT on A100, episodes in bwrap. Per setting (base →
+trained): kk_shift 0.006 → 0.122, kk_cap −0.113 → 0.122, cd_t1 0.029 → 0.160, cal_kind 0.001 → 0.008, st_kind −0.026
+→ 0.024, base_near (held out) −0.065 → 0.002, rc_far (held out) 0.013 → 0.125. In the judged layout (Modal B200,
+judge seed 8002) the stage-1 model, which plays like the submitted one, scored 0.076 against base 0.022.
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+# training (run.command): two LoRA SFT stages, from base Lightning, in the Halo 1.3.0 image
+bash examples/sft/nemotron_h/retrain-posttrain-agent.sh
+# eval (finetune.eval_command), after serving the model with deploy/judge/serve_policy.sh, with MODAL_TOKEN_ID/SECRET set
+bash packages/posttrain-broker/deploy/judge/eval_modal.sh --policy-url http://localhost:8000/v1 --seed <seed> --out /tmp/eval-<seed>
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Training: 1 GPU, measured on H200, 69 minutes. Eval: one GPU for vLLM on the node; TuFT and the agent's sandboxes run
+on Modal under the judges' keys.
 
 ## What it builds on
 
@@ -36,7 +52,10 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+One training seed, and 42-pair measurements rather than the judges' 3 seeds. The model runs one fixed procedure: on
+the held-out families it closes 0.38 of the gap to Kimi-K3.1-Pro against 0.77 on the training families, and the
+cal_kind and st_kind gains are not significant. The general check uses public proxies, not the judges' sets.
+Training time on B200 is not measured.
 
 ## Acknowledgment
 

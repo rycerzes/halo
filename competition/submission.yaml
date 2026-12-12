@@ -31,10 +31,10 @@ track: "ft-nemotron"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Nemotron 3.5 Lightning learns to post-train a small model: SFT on its own procedure-following episodes"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "We built an agent environment in which a model post-trains Qwen3-0.6B through a Tinker-compatible API (TuFT) in 30 minutes, scored on a hidden split minus a capped control-set penalty, and used Halo to train Nemotron 3.5 Lightning in it. Teacher SFT, DAgger, PivotRL, DPO and rejection-sampling SFT did not beat base Lightning. What did: a fixed, measured training procedure given as a hint during collection, then LoRA SFT on Lightning's own episodes with the hint stripped (two rounds), and a short second LoRA on base Lightning's own correct tool calls to repair the native tool use the first stage cost. The trained model beats base Lightning by +0.102 mean episode reward over 42 paired episodes, held-out task families included, and stays within 2 points of base on IFEval, MMLU-Pro, GSM8K and BFCL. Code: packages/posttrain-broker (environment, broker, eval, data pipeline) and two LoRA SFT recipes under examples/sft/nemotron_h/."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "bash examples/sft/nemotron_h/retrain-posttrain-agent.sh"       # ONE command that reproduces your result
+  config: "examples/sft/nemotron_h/nemotron-3.5-lightning-ep1-lora-posttrain-agent-proc2.yaml; examples/sft/nemotron_h/nemotron-3.5-lightning-ep1-lora-posttrain-agent-proc3c.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 69     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,27 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "mean episode reward: uplift of Qwen3-0.6B on the hidden split (200 items) minus min(0.25, max(0, control drop - 0.07)) on the control set (100 items), paired by setting and episode seed"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "reward (accuracy points as a fraction)"
+  baseline: -0.022    # headline number WITHOUT your change (base commit, or the base model)
+  value: 0.080       # the same WITH it
+  repeats: 6     # how many times you measured each side. At least 3.
+  seed: 42
+  conditions: "7 settings (5 training task families, 2 held-out families) x episode seeds 9101-9106 = 42 episodes per model, base and trained on the same setting, seed and TuFT server; difference +0.102, 95% CI [+0.067, +0.142] (bootstrap over pairs). Agent: mini-swe-agent 2.4.6, bash only, text mode; temperature 1.0, top_p 0.95, 16,384-token replies; 30 min, 60 actions, 60 optimizer steps, 8 training runs, 8 dev_eval per episode. Each model on vLLM 0.32.0 (Halo image, 1x H200, HF Jobs); TuFT on A100 (Azure); episodes in bwrap. seed is the training seed."    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+    - {label: "kk_shift (training family), 6 pairs", baseline: 0.006, value: 0.122}
+    - {label: "kk_cap (training family), 6 pairs", baseline: -0.113, value: 0.122}
+    - {label: "cd_t1 (training family), 6 pairs", baseline: 0.029, value: 0.160}
+    - {label: "cal_kind (training family), 6 pairs", baseline: 0.001, value: 0.008}
+    - {label: "st_kind (training family), 6 pairs", baseline: -0.026, value: 0.024}
+    - {label: "base_near (held out), 6 pairs", baseline: -0.065, value: 0.002}
+    - {label: "rc_far (held out), 6 pairs", baseline: 0.013, value: 0.125}
+    - {label: "judged layout (eval_modal.sh, Modal B200), judge seed 8002, 42 pairs, stage-1 model proc2-sft1 checkpoint-190 (plays like the submitted model: +0.001 [-0.013, +0.015] over 42 pairs)", baseline: 0.022, value: 0.076}
+                    # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -102,15 +111,19 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "rycerzes/halo-nemotron-3.5-lightning-posttrain-agent"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
+  recipe: "examples/sft/nemotron_h/nemotron-3.5-lightning-ep1-lora-posttrain-agent-proc2.yaml; examples/sft/nemotron_h/nemotron-3.5-lightning-ep1-lora-posttrain-agent-proc3c.yaml"            # path of the Halo config you trained with
+  command: "bash examples/sft/nemotron_h/retrain-posttrain-agent.sh"           # the training command you ran. Its seed goes in result.seed.
+  dataset: "rycerzes/halo-lightning-agent-procedure"           # where your FULL training dataset is, on HuggingFace
+  dataset_code: "packages/posttrain-broker/src/posttrain_broker/episode/proc_set.py; packages/posttrain-broker/deploy/hf/tool_rows.py"      # path of the code that generated it
+  generated_with:
+    - "Modal: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 (vLLM 0.32.0; proc1 and proc2 episodes)"
+    - "Modal: proc1-sft1, our round-1 LoRA of Nemotron 3.5 Lightning (vLLM 0.32.0; proc2 episodes)"
+    - "Hugging Face Jobs: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 (vLLM 0.32.0; tools1 rows on xLAM prompts)"
+                        # models that generated the data, each as "<service>: <model>"
+  eval_command: "bash packages/posttrain-broker/deploy/judge/eval_modal.sh --policy-url http://localhost:8000/v1 --seed <seed> --out /tmp/eval-<seed>"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  eval_data: "generated from the judge seed: packages/posttrain-broker/src/posttrain_broker/episode/settings.py (7 settings) and posttrain_broker/tasks (item generators); no fixed files"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
@@ -157,8 +170,8 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "The eval needs the policy served first, on GPU 0 in the Halo vLLM image (vllm-0.32.0-1.3.0): base model: bash packages/posttrain-broker/deploy/judge/serve_policy.sh ; trained model: bash packages/posttrain-broker/deploy/judge/serve_policy.sh rycerzes/halo-nemotron-3.5-lightning-posttrain-agent main . eval_modal.sh then runs with MODAL_TOKEN_ID and MODAL_TOKEN_SECRET in the environment: TuFT servers (B200) and each episode's sandbox (CPU, no outbound network) run on Modal under those keys; the hidden split and grader stay on the node. One judge seed = 2 episodes per setting (14); base Lightning took 40.2 min for one seed including start-up. The training command is the two-stage retrain; a rerun from scratch matched both stages' training loss within 0.004 per step (notes: measurements/retrain-check.md). Our headline pairs ran in our Azure layout (A100 TuFT, bwrap); the Modal point in result.points is the judged layout."           # free form: anything else the judges should know
+limitations: "One training seed; the gain is measured on 42-pair runs (seeds 9101-9106, and 8002 in the judged layout for the stage-1 model), not on the judges' 3 seeds. The model runs one fixed procedure: on the held-out families it closes 0.38 of the gap to Kimi-K3.1-Pro against 0.77 on the training families, and cal_kind and st_kind gains are not significant. The general check uses public proxies (IFEval, MMLU-Pro, GSM8K, BFCL v4 non-live), not the judges' sets. Training time on B200 not measured (69 min on 1x H200). The eval costs Modal B200 time under the judges' keys."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
