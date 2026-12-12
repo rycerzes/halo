@@ -49,8 +49,10 @@ on Modal under the judges' keys.
 ## What it builds on
 
 Halo 1.3.0; TuFT 0.2.2 (agentscope-ai/TuFT); mini-swe-agent 2.4.6; the Tinker Python SDK 0.25 and its API
-reference; Qwen/Qwen3-0.6B; bubblewrap; Salesforce/xlam-function-calling-60k (CC-BY-4.0); bfcl-eval 2026.3.23; lm-eval
-0.4.13 with google/IFEval, TIGER-Lab/MMLU-Pro and openai/gsm8k. Partner platforms: Modal (the eval's TuFT servers and
+reference; Qwen/Qwen3-0.6B; reasoning-gym 0.1.25 and Reasoning Core 0.5.0 (every task item); vLLM 0.32.0; trackio;
+bubblewrap; Salesforce/xlam-function-calling-60k (CC-BY-4.0); bfcl-eval 2026.3.23; lm-eval
+0.4.13 with google/IFEval, TIGER-Lab/MMLU-Pro and openai/gsm8k. Environment design after FrontierSWE's FrogsGame,
+RE-Bench and PostTrainBench; DAgger, PivotRL and CaRT in the rounds that did not beat base. Partner platforms: Modal (the eval's TuFT servers and
 sandboxes; collection and gates), Nebius Token Factory (Kimi-K3.1-Pro and base Lightning episodes), Baseten (Nemotron 3
 Ultra labels in the DAgger rounds), White Circle (policy verdicts in the reward of the offline GRPO round, which is not
 in the submitted model).
