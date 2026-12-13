@@ -444,6 +444,9 @@ NEMOTRON_H = MoEFamilySpec(
         "both pinned rollout engines serve the release, and no online update into either has been validated end to "
         "end (agent-docs/models/nemotron-h.md#rl-weight-sync says what lifts this)"
     ),
+    # Attention LoRA, loaded by vLLM 0.32 beside its launch base; the engine serves the shared experts' adapters too,
+    # but the trainer refuses PEFT LoRA inside an EP layer (agent-docs/models/nemotron-h.md#rl-weight-sync).
+    adapter_sync_backends=("vllm",),
     refuses_trl_image_rows=(
         "TRL's vision path computes no reference ahead of training, so a full fine-tune holds the unsharded frozen "
         "reference on every GPU beside the policy, and neither method has been validated on this family's images"

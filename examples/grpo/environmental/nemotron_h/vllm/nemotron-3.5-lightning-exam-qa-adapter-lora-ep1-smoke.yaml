@@ -1,0 +1,85 @@
+# Environmental GRPO smoke — NVIDIA Nemotron 3.5 Lightning, LoRA r16 on attention, one
+# trainer GPU (EP1, the grouped-GEMM EP layers) beside one vLLM 0.32 server. The policy reaches the server as an
+# adapter (rollout_adapter_sync): the server keeps the release it launched with and loads each version from
+# rollout_adapter_dir, which the trainer and the server read at the same path. No base push exists for nemotron_h.
+# Serve (vLLM 0.32 with Halo's patches, the halo:vllm-0.32.0 image or the same release in a venv) from the hub-cache
+# snapshot the trainer reads, under the hub id: a bare hub id is reported as the model path, which matches no snapshot,
+# and the first sync refuses a server it cannot match to the trainer's base.
+#   VLLM_ALLOW_RUNTIME_LORA_UPDATING=True vllm serve <hub cache>/models--nvidia--NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/snapshots/a9904d24bcc1d289a1950fa9d2b978c47cf903b9 \
+#     --served-model-name nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 --moe-backend triton \
+#     --return-tokens-as-token-ids --logprobs-mode processed_logprobs --enable-prefix-caching \
+#     --mamba-ssm-cache-dtype float32 --reasoning-parser nemotron_v3 --enable-auto-tool-choice \
+#     --tool-call-parser qwen3_coder --max-model-len 8192 --enable-lora --max-lora-rank 16 --max-loras 2 --max-cpu-loras 4
+# Launch: halo launch grpo/environmental <this config> --nproc 1 --dataset=<jsonl with question/answer>
+# A smoke: three steps, closed-book exam_qa on short arithmetic questions.
+
+# --- Model ---
+model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+model_revision: a9904d24bcc1d289a1950fa9d2b978c47cf903b9  # the server's --revision, so a restart matches the base
+pad_token: <unk>
+
+# --- Parallelism (one trainer GPU) ---
+expert_parallel_size: 1
+moe_balancing: none        # bias_update would move the routing the server keeps
+fp32_non_ep_params: false  # the engine stores bf16 adapters, and adapter sync refuses fp32 ones
+
+# --- LoRA: attention only, as a regex (a list's up_proj/down_proj would peel to native routed-expert LoRA, which no
+# vLLM 0.32 adapter carries on this family). vLLM also serves the shared experts' up/down_proj, but the trainer
+# refuses PEFT LoRA inside an EP layer (reject_peft_lora_in_ep_layers), the shared expert included ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*\.mixer\.(q_proj|k_proj|v_proj|o_proj)'
+
+# --- Environment ---
+environment_type: exam_qa
+max_turns: 2
+
+# --- Rollout server (adapter sync) ---
+rollout_backend: vllm
+rollout_server_url: http://localhost:8000
+rollout_adapter_sync: true
+rollout_adapter_dir: /tmp/adapters
+rollout_connection_timeout: 1800.0
+request_timeout: 600.0
+rollout_actor_budget: 16
+max_concurrent_rollouts: 16
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_max_tokens: 2048
+enable_prefetch: false
+
+# --- Dataset ---
+dataset:
+- path/to/questions.jsonl
+prompt_field: question
+max_prompt_length: null
+
+# --- GRPO ---
+num_generations: 4
+beta: 0.0
+loss_type: dapo
+scale_rewards: batch
+
+# --- Training ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8   # two groups of num_generations a step
+use_chunked_grpo_logprobs: true
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true            # a MoE runs reentrant GC
+max_steps: 3
+learning_rate: 1.0e-05
+lr_scheduler_type: constant
+warmup_steps: 0
+
+# --- Output ---
+output_dir: checkpoints/env-grpo-nemotron-3.5-lightning-exam-qa-adapter-smoke
+save_strategy: "no"
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true
+report_to: none

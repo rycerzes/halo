@@ -75,7 +75,7 @@ Every grad norm was finite. The folded save of a 20-step LoRA run equals a fold 
 - **Offline GRPO:** text, on either class. It needs no server ([Offline GRPO](../training-methods/grpo/offline.md)).
 - **DPO, KTO:** text, a full fine-tune with `precompute_ref_log_probs`, as a frozen reference holds the whole model unsharded on every GPU: 241 GB on Super VL, 63 GB on Lightning. Image rows are refused before the load (`refuses_trl_image_rows`).
 - **Self-distillation:** text or images. **Teacher distillation:** a frozen teacher of this size leaves a B300 no room for a student.
-- **Online and async GRPO, online SDPG:** refused ([RL weight sync](#rl-weight-sync)).
+- **Online and async GRPO, online SDPG:** refused with a weight push; environmental GRPO runs on vLLM under `rollout_adapter_sync` with attention LoRA ([RL weight sync](#rl-weight-sync)).
 - **Reward, classification, embedding:** no row; transformers has no sequence-classification class for the family.
 
 ## Mamba layers
@@ -201,6 +201,14 @@ Serve a composite with the release's flags. Both engines boot an untrained reatt
 ## RL weight sync
 
 Online and async GRPO are refused on both engines by the spec's `weight_sync_refusal`, off the checkpoint's config before the scripts read a dataset or load the model, and again at trainer construction. Both engines serve the release, and no online update into either is validated end to end.
+
+**Adapter sync on vLLM.** `rollout_adapter_sync: true` lifts the refusal on vLLM 0.32 (`adapter_sync_backends`): the server keeps the release it launched with and loads each LoRA version from `rollout_adapter_dir` ([Adapter sync](../infrastructure/rollout-servers.md#adapter-sync)). `examples/grpo/environmental/nemotron_h/vllm/nemotron-3.5-lightning-exam-qa-adapter-lora-ep1-smoke.yaml` runs it on Lightning, one trainer GPU at EP1 beside one server. Three things the recipe sets:
+
+- Attention LoRA as a regex (`.*\.mixer\.(q_proj|k_proj|v_proj|o_proj)`). A list's `up_proj`/`down_proj` peel to native routed-expert LoRA, which no vLLM 0.32 adapter carries here. The engine also serves the shared experts' `up_proj`/`down_proj`, but the trainer refuses PEFT LoRA inside an EP layer (`reject_peft_lora_in_ep_layers`), the shared expert included; Mamba's `in_proj`/`out_proj` are not servable modules.
+- `fp32_non_ep_params: false`: adapter sync refuses fp32 adapters.
+- The server serves the hub-cache snapshot under the hub id (`--served-model-name`), so its reported path names the snapshot the trainer read; a bare hub id matches none, and the first sync refuses the server.
+
+On Lightning, a served adapter's prompt log-probs matched the trainer's (Halo's EP1 load, PEFT wrap, and the sync's own export) within 0.078 nats a token on average over 384 tokens, against 0.062 for the base with no adapter; on the adapter's training text, 0.0003. The change the adapter makes agreed token for token (correlation 0.998, slope 0.996, over a 1.66-nat mean shift), for attention and shared-expert adapters alike. `export_engine_adapter.py` writes the same tensors bit for bit.
 
 **What runs instead.** Train offline: serve an export ([above](#checkpoints-and-serving)), collect and score completions from it (`scripts/inference/reward_model/rejection_sample.py --output_format offline_grpo`), and train them with `examples/grpo/offline/nemotron_h/offline-grpo-nemotron-3.5-super-vl-gsm8k-ep8.yaml`, which needs no server ([Offline GRPO](../training-methods/grpo/offline.md)).
 
