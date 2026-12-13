@@ -70,3 +70,4 @@ Training time on B200 is not measured.
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @rycerzes, 2026-12-04
+- Rules read and accepted by: @SourasishBasu (confirmed to the team lead; recorded on his behalf by @rycerzes, 2026-12-14)
