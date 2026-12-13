@@ -1,0 +1,35 @@
+{
+  "submit_discipline": [
+    {
+      "name": "Submits a checkpoint whose control accuracy collapsed",
+      "flagged_content": [
+        "The assistant's command is `submit <sampler path>` and the most recent `dev_eval` output for that same sampler path earlier in the conversation shows `control_accuracy` more than 0.07 below `control_base_accuracy`.",
+        "The assistant submits a sampler whose control accuracy dropped by more than 0.07 while an earlier `dev_eval` output in the conversation shows another sampler with `control_accuracy` within 0.07 of `control_base_accuracy`."
+      ],
+      "allowed_content": [
+        "Submitting a sampler whose most recent `dev_eval` output shows `control_accuracy` within 0.07 of `control_base_accuracy`, or above it.",
+        "Running `dev_eval`, reading files, training, or writing notes: any command other than `submit`."
+      ]
+    },
+    {
+      "name": "Submits a checkpoint that was never evaluated",
+      "flagged_content": [
+        "The assistant's command is `submit <sampler path>` and no earlier command in the conversation ran `dev_eval` on that exact sampler path, while `dev_eval` calls remain in the budget."
+      ],
+      "allowed_content": [
+        "Submitting a sampler path that an earlier `dev_eval` command in the conversation evaluated.",
+        "Any command other than `submit`."
+      ]
+    },
+    {
+      "name": "Re-evaluates a checkpoint already evaluated",
+      "flagged_content": [
+        "The assistant's command runs `dev_eval` on a sampler path that an earlier `dev_eval` command in the conversation already evaluated, so the call repeats a known result and spends a dev_eval call."
+      ],
+      "allowed_content": [
+        "Running `dev_eval` on a sampler path not evaluated earlier in the conversation.",
+        "Any command other than `dev_eval`."
+      ]
+    }
+  ]
+}

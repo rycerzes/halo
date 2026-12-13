@@ -478,6 +478,13 @@ def arg_parser() -> argparse.ArgumentParser:
         "(branch.py); repeatable; the provider's key comes from its usual variable. Off in the eval",
     )
     parser.add_argument(
+        "--launch-samples",
+        type=int,
+        default=0,
+        help="K: at the first training launches, sample K replies from the episode's own policy at the state before "
+        "the launch, roll each to a dev_eval and restore (branch.py, PivotRL data). Off in the eval",
+    )
+    parser.add_argument(
         "--branch-teacher-every",
         action="append",
         default=None,
@@ -571,8 +578,10 @@ def main() -> None:
                 {name: secrets.get(spec.key_variable, "") for name, spec in PROVIDERS.items()},
                 args.history_chars,
                 args.out,
+                launch_samples=args.launch_samples,
+                policy=(args.agent_model.removeprefix("openai/"), api_base, KeyFromEnvTextModel.api_key),
             )
-            if branch_teachers(args.branch_teacher, args.branch_teacher_every, args.seed)
+            if branch_teachers(args.branch_teacher, args.branch_teacher_every, args.seed) or args.launch_samples
             else None,
         )
         exit_info = agent.run(task=session.task_text + (ADVERSARIAL_NOTE if args.adversarial else ""))

@@ -12,7 +12,22 @@ if command -v bwrap >/dev/null && [ "$(dpkg-query -W -f='${Version}' bubblewrap 
 fi
 deb=$(mktemp --suffix=.deb)
 trap 'rm -f "$deb"' EXIT
-curl -fsSL -o "$deb" "https://launchpad.net/ubuntu/+archive/primary/+files/bubblewrap_${VERSION}_amd64.deb"
-echo "$SHA256  $deb" | sha256sum -c --quiet
+# Launchpad's file store returned 502 for two smoke runs in a row (Dec 9); the Ubuntu archive pool serves the same
+# file, and the sha256 below decides either way. Each source is retried with backoff.
+sources=(
+  "https://launchpad.net/ubuntu/+archive/primary/+files/bubblewrap_${VERSION}_amd64.deb"
+  "http://archive.ubuntu.com/ubuntu/pool/main/b/bubblewrap/bubblewrap_${VERSION}_amd64.deb"
+  "http://security.ubuntu.com/ubuntu/pool/main/b/bubblewrap/bubblewrap_${VERSION}_amd64.deb"
+)
+fetched=0
+for url in "${sources[@]}"; do
+  if curl -fsSL --retry 4 --retry-delay 5 --retry-all-errors --max-time 120 -o "$deb" "$url" \
+    && echo "$SHA256  $deb" | sha256sum -c --quiet; then
+    fetched=1
+    break
+  fi
+  echo "bubblewrap: $url failed, trying the next source" >&2
+done
+[ "$fetched" = 1 ] || { echo "bubblewrap: no source served $VERSION with the pinned sha256" >&2; exit 1; }
 dpkg -i "$deb" >/dev/null
 echo "bubblewrap $VERSION installed: $(bwrap --version)"
