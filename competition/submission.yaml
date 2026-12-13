@@ -161,7 +161,9 @@ final_review: false
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []
+trajectories:
+  - "https://huggingface.co/datasets/rycerzes/halo-nemotron-posttrain-agent-trajectories"
+  - "https://huggingface.co/datasets/rycerzes/halo-nemotron-posttrain-agent-trajectories/resolve/main/trajectories.tar.gz"
 builds_on:
   - "Halo 1.3.0 (whitecircle/halo): LoRA SFT and offline GRPO for Nemotron-H, its vLLM and training images"
   - "TuFT 0.2.2 (agentscope-ai/TuFT): the Tinker-compatible training server the agent trains Qwen3-0.6B through"
@@ -185,8 +187,7 @@ writeup: "https://huggingface.co/spaces/rycerzes/halo-nemotron-posttrain-agent" 
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents:
-  - {name: "Claude Code", model: "Claude Opus, DeepSeek, GLM-5.4"}
-  - {name: "OpenCode", model: "Claude Opus, DeepSeek, GLM-5.4"}
+  - {name: "OpenCode", model: "Claude Opus and Claude Sonnet (Claude Agent SDK provider); Gemini 4 Neon via Cursor in one subagent session"}
                     # coding agents used: - {name: "Claude Code", model: "..."}
 notes: "The eval needs the policy served first, on GPU 0 in the Halo vLLM image (vllm-0.32.0-1.3.0): base model: bash packages/posttrain-broker/deploy/judge/serve_policy.sh ; trained model: bash packages/posttrain-broker/deploy/judge/serve_policy.sh rycerzes/halo-nemotron-3.5-lightning-posttrain-agent main . eval_modal.sh then runs with MODAL_TOKEN_ID and MODAL_TOKEN_SECRET in the environment: TuFT servers (B200) and each episode's sandbox (CPU, no outbound network) run on Modal under those keys; the hidden split and grader stay on the node. One judge seed = 2 episodes per setting (14); base Lightning took 40.2 min for one seed including start-up. The training command is the two-stage retrain; a rerun from scratch matched both stages' training loss within 0.004 per step (notes: measurements/retrain-check.md). Our headline pairs ran in our Azure layout (A100 TuFT, bwrap); the Modal point in result.points is the judged layout."           # free form: anything else the judges should know
 limitations: "One training seed; the gain is measured on 42-pair runs (seeds 9101-9106, and 8002 in the judged layout for the stage-1 model), not on the judges' 3 seeds. The model runs one fixed procedure: on the held-out families it closes 0.38 of the gap to Kimi-K3.1-Pro against 0.77 on the training families, and cal_kind and st_kind gains are not significant. The general check uses public proxies (IFEval, MMLU-Pro, GSM8K, BFCL v4 non-live), not the judges' sets. Training time on B200 not measured (69 min on 1x H200). The eval costs Modal B200 time under the judges' keys."     # free form: where it does not help, what it costs, what you did not test
