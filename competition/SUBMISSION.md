@@ -23,6 +23,7 @@ Lightning's own episodes with the hint stripped, and a short second LoRA on base
 repair the native tool use the first stage cost. The trained model stays within 2 points of base on IFEval,
 MMLU-Pro, GSM8K and BFCL. Model: `rycerzes/halo-nemotron-3.5-lightning-posttrain-agent`; data:
 `rycerzes/halo-lightning-agent-procedure`.
+Writeup: https://huggingface.co/spaces/rycerzes/halo-nemotron-posttrain-agent (episode explorer: https://rycerzes-halo-nemotron-posttrain-agent.static.hf.space/episodes).
 
 ## Result
 
